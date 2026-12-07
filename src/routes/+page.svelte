@@ -398,10 +398,27 @@
         <div class="tg tg-save">
           <div class="tg-label">save</div>
           {#if fwState.fullScreenBoot}
-            <label>
-              <input type="checkbox" bind:checked={fwState.hideEchoMenuTitle} disabled={fwState.isProcessing} />
-              hide main menu title bar
+            {#if !fwState.hasEchoMenuTransition && !fwState.menuTransitionZip}
+              <label>
+                <input type="checkbox" bind:checked={fwState.hideEchoMenuTitle} disabled={fwState.isProcessing} />
+                hide main menu title bar
+              </label>
+            {/if}
+            <label class="menu-transition-option">
+              <span class="tg-label">experimental menu transitions</span>
+              <input type="file" accept=".zip" disabled={fwState.isProcessing}
+                aria-describedby="menu-transition-format"
+                onchange={(event) => {
+                  fwState.menuTransitionZip = event.currentTarget.files?.[0] ?? null;
+                  event.currentTarget.value = '';
+                }} />
             </label>
+            <small id="menu-transition-format">ZIP with 01.png–06.png, each 480×120. The menu title bar is hidden.</small>
+            {#if fwState.menuTransitionZip}
+              <button class="tbtn" disabled={fwState.isProcessing} onclick={() => (fwState.menuTransitionZip = null)}>
+                Remove {fwState.menuTransitionZip.name}
+              </button>
+            {/if}
           {/if}
           <button class="tbtn tbtn-accent tbtn-save" onclick={() => fwState.exportFirmware()} disabled={fwState.isProcessing}>
             <i class="fa-solid fa-floppy-disk"></i> download .img
@@ -824,6 +841,8 @@
   .tbtn-sm { font-size: 11px; justify-content: center; border: 1px solid var(--border); border-radius: 3px; padding: 5px 8px; }
   .tbtn-sm:hover:not(:disabled) { border-color: var(--text-dim); }
   .tbtn-save { font-size: 13px; padding: 10px 0; letter-spacing: 0.2px; }
+  .menu-transition-option { display: grid; gap: 5px; }
+  .menu-transition-option input { width: 100%; }
 
   .import-drop {
     border: 1px dashed var(--border); border-radius: 3px; padding: 8px 10px;

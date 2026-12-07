@@ -15,6 +15,13 @@ import {
 import { detectTofu } from "$lib/rse/utils/tofu-detector";
 import { imageToRgb565 } from "$lib/rse/utils/bitmap";
 import { isEchoMenuTitleHidden, setEchoMenuTitleHidden } from "$lib/rse/utils/echo-image-resources";
+import {
+  isEchoMenuTransitionPatched,
+  MENU_TRANSITION_FILES,
+  MENU_TRANSITION_HEIGHT,
+  MENU_TRANSITION_WIDTH,
+  rebuildEchoMenuTransition,
+} from "$lib/rse/utils/echo-menu-transition";
 import { UNICODE_RANGES } from "$lib/rse/utils/unicode-ranges";
 import { debugMode, debugAnimationComplete } from "$lib/stores";
 import { extractThemeColors, type ColorWrite } from "$lib/rse/theme";
@@ -94,6 +101,8 @@ export class FirmwareState {
   imageList = $state<BitmapFileInfo[]>([]);
   fullScreenBoot = $state(false);
   hideEchoMenuTitle = $state(false);
+  menuTransitionZip = $state<File | null>(null);
+  hasEchoMenuTransition = $derived(!!this.originalFirmwareData && isEchoMenuTransitionPatched(this.originalFirmwareData));
   firmwareType = $state<'echo' | 'mini' | 'unknown'>('unknown');
   deviceColor = $state('black');
   loadedFileName = $state('firmware');
@@ -1173,6 +1182,7 @@ export class FirmwareState {
 
   async loadFirmware(file: File) {
     this.fullScreenBoot = false;
+    this.menuTransitionZip = null;
     this.isProcessing = true;
     this.progress = 10;
     this.statusMessage = `Loading ${file.name}...`;
@@ -1207,6 +1217,7 @@ export class FirmwareState {
 
   loadFirmwareFromBuffer(firmwareData: Uint8Array, filename: string) {
     this.fullScreenBoot = false;
+    this.menuTransitionZip = null;
     this.hideEchoMenuTitle = isEchoMenuTitleHidden(firmwareData);
     this.isProcessing = true;
     this.progress = 10;
@@ -1555,8 +1566,23 @@ export class FirmwareState {
 
     try {
       // Get firmware from worker (single source of truth)
-      const firmwareData = await this.getFirmwareFromWorker();
-      if (this.fullScreenBoot && (this.hideEchoMenuTitle || isEchoMenuTitleHidden(firmwareData))) {
+      let firmwareData = await this.getFirmwareFromWorker();
+      if (this.menuTransitionZip) {
+        this.statusMessage = "Building menu transitions...";
+        const { default: JSZip } = await import("jszip");
+        const zip = await JSZip.loadAsync(await this.menuTransitionZip.arrayBuffer());
+        const strips: Uint8Array[] = [];
+        for (const name of MENU_TRANSITION_FILES) {
+          const entry = zip.file(name);
+          if (!entry) throw new Error(`Missing ${name} in the transition ZIP`);
+          const source = new File([await entry.async("blob")], name, { type: "image/png" });
+          const image = await imageToRgb565(source, MENU_TRANSITION_WIDTH, MENU_TRANSITION_HEIGHT);
+          if (!image) throw new Error(`${name} must be 480×120 pixels`);
+          strips.push(image.rgb565Data);
+        }
+        firmwareData = rebuildEchoMenuTransition(firmwareData, strips);
+      } else if (this.fullScreenBoot && !isEchoMenuTransitionPatched(firmwareData) &&
+        (this.hideEchoMenuTitle || isEchoMenuTitleHidden(firmwareData))) {
         setEchoMenuTitleHidden(firmwareData, this.hideEchoMenuTitle);
       }
 

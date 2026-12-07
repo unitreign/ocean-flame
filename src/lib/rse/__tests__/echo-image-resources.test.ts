@@ -7,6 +7,7 @@ import {
 	isEchoMenuTitleHidden, setEchoMenuTitleHidden,
 } from '../utils/echo-image-resources';
 import { buildBitmapListFromMetadata } from '../utils/metadata';
+import { isEchoMenuTransitionPatched, rebuildEchoMenuTransition } from '../utils/echo-menu-transition';
 
 const COUNT = 45;
 const MIB = 0x100000;
@@ -77,6 +78,35 @@ function expectSameBytes(before: Uint8Array, after: Uint8Array) {
 }
 
 describe('ECHO ROCK26IMAGERES rebuilding', () => {
+	it.skipIf(!process.env.EMB_ECHO_V200_IMG)('appends six menu strips and installs the guarded V2 render hook', () => {
+		const original = readFileSync(process.env.EMB_ECHO_V200_IMG!);
+		const strips = Array.from({ length: 6 }, (_, index) => new Uint8Array(480 * 120 * 2).fill(index + 1));
+		const before = parseEchoImageResources(original);
+		const rebuilt = rebuildEchoMenuTransition(original, strips);
+		const after = parseEchoImageResources(rebuilt);
+		const patched = new Set<number>();
+		for (const [i, id] of [100, 105, 104, 103, 102, 101].entries()) {
+			for (const target of [id, id + 366]) {
+				patched.add(target);
+				const entry = after.entries[target];
+				expect(entry).toMatchObject({ width: 480, height: 342 });
+				expectSameBytes(before.entries[target].data, entry.data.subarray(0, FRAME_BYTES));
+				expectSameBytes(strips[i], entry.data.subarray(FRAME_BYTES));
+			}
+		}
+		for (const [id, entry] of after.entries.entries()) {
+			if (!patched.has(id)) expectSameBytes(before.entries[id].data, entry.data);
+		}
+		expect(isEchoMenuTransitionPatched(rebuilt)).toBe(true);
+		expectSameBytes(original.subarray(0x8367a, before.graphicsStart),
+			rebuilt.subarray(0x8367a, after.graphicsStart));
+		expect(checksum(rebuilt)).toBe(rockchipCrc32(rebuilt.subarray(0, -4)));
+		expectSameBytes(rebuilt, rebuildEchoMenuTransition(rebuilt, strips));
+		const unexpected = rebuilt.slice();
+		unexpected[0x8367a] ^= 1;
+		expect(() => rebuildEchoMenuTransition(unexpected, strips)).toThrow('Unexpected main menu renderer instructions');
+	});
+
 	it.skipIf(!process.env.EMB_ECHO_V200_IMG)('hides and restores only the V2 main menu title calls', () => {
 		const original = readFileSync(process.env.EMB_ECHO_V200_IMG!);
 		const edited = new Uint8Array(original);

@@ -14,6 +14,7 @@ import {
 } from "$lib/rse/utils/tofu-font";
 import { detectTofu } from "$lib/rse/utils/tofu-detector";
 import { imageToRgb565 } from "$lib/rse/utils/bitmap";
+import { isEchoMenuTitleHidden, setEchoMenuTitleHidden } from "$lib/rse/utils/echo-image-resources";
 import { UNICODE_RANGES } from "$lib/rse/utils/unicode-ranges";
 import { debugMode, debugAnimationComplete } from "$lib/stores";
 import { extractThemeColors, type ColorWrite } from "$lib/rse/theme";
@@ -91,6 +92,8 @@ export class FirmwareState {
   treeNodes = $state<TreeNode[]>([]);
 
   imageList = $state<BitmapFileInfo[]>([]);
+  fullScreenBoot = $state(false);
+  hideEchoMenuTitle = $state(false);
   firmwareType = $state<'echo' | 'mini' | 'unknown'>('unknown');
   deviceColor = $state('black');
   loadedFileName = $state('firmware');
@@ -199,6 +202,7 @@ export class FirmwareState {
 
       if (type === "success") {
         if (id === "analyze") {
+          this.fullScreenBoot = e.data.fullScreenBoot === true;
           if (this._pendingFlacOperation) {
             // FLAC unlock/edit in progress - handle completion specially
             // Don't clear the flag yet - it will be cleared after listImages completes
@@ -298,6 +302,22 @@ export class FirmwareState {
       } else if (type === "error") {
         this.statusMessage = `Error: ${error}`;
         this.isProcessing = false;
+      }
+
+      if (type === "success" && result?.updatedImages) {
+        const images = result.updatedImages as BitmapFileInfo[];
+        if (this.selectedNode?.type === "image") {
+          const currentName = (this.selectedNode.data as BitmapFileInfo).name;
+          const updated = images[this.imageList.findIndex(img => img.name === currentName)];
+          if (updated?.name === currentName) {
+            this.selectedNode = { ...this.selectedNode, data: updated };
+          } else {
+            this.selectedNode = null;
+            this.imageData = null;
+          }
+        }
+        this.imageList = images;
+        void this.buildImageTree(images, false);
       }
     };
 
@@ -406,7 +426,7 @@ export class FirmwareState {
     ];
   }
 
-  async buildImageTree(images: BitmapFileInfo[]) {
+  async buildImageTree(images: BitmapFileInfo[], refreshColors = true) {
     const fwType = this.firmwareType;
 
     // ── Mini: flat list with real BMP names ──
@@ -715,7 +735,7 @@ export class FirmwareState {
     }
 
     // Build color tree after images (last async operation)
-    await this.buildColorTree();
+    if (refreshColors) await this.buildColorTree();
   }
 
   async buildColorTree() {
@@ -1152,6 +1172,7 @@ export class FirmwareState {
   }
 
   async loadFirmware(file: File) {
+    this.fullScreenBoot = false;
     this.isProcessing = true;
     this.progress = 10;
     this.statusMessage = `Loading ${file.name}...`;
@@ -1160,6 +1181,7 @@ export class FirmwareState {
     try {
       const arrayBuffer = await file.arrayBuffer();
       const firmwareData = new Uint8Array(arrayBuffer);
+      this.hideEchoMenuTitle = isEchoMenuTitleHidden(firmwareData);
       this.originalFirmwareData = new Uint8Array(arrayBuffer);
 
       this.replacedImages = [];
@@ -1184,6 +1206,8 @@ export class FirmwareState {
   }
 
   loadFirmwareFromBuffer(firmwareData: Uint8Array, filename: string) {
+    this.fullScreenBoot = false;
+    this.hideEchoMenuTitle = isEchoMenuTitleHidden(firmwareData);
     this.isProcessing = true;
     this.progress = 10;
     this.statusMessage = `Loading ${filename}...`;
@@ -1532,6 +1556,9 @@ export class FirmwareState {
     try {
       // Get firmware from worker (single source of truth)
       const firmwareData = await this.getFirmwareFromWorker();
+      if (this.fullScreenBoot && (this.hideEchoMenuTitle || isEchoMenuTitleHidden(firmwareData))) {
+        setEchoMenuTitleHidden(firmwareData, this.hideEchoMenuTitle);
+      }
 
       const filename = `${this.loadedFileName}_modified.img`;
       await fileIO.writeFile(filename, firmwareData);
@@ -1852,33 +1879,42 @@ export class FirmwareState {
     }
   }
 
-  async handleSequenceReplace(mappings: { target: BitmapFileInfo; source: File }[]) {
+  async handleSequenceReplace(
+    mappings: { target: BitmapFileInfo; source: File; dimensions?: { width: number; height: number } }[],
+    fullScreenBoot = false,
+  ) {
     this.isProcessing = true;
     this.statusMessage = `Processing ${mappings.length} images...`;
     const replacements: SequenceReplacement[] = [];
     try {
-      for (const { target, source } of mappings) {
-        const rgb565Result = await imageToRgb565(source, target.width, target.height, { resize: true, grayscale: false });
+      for (const { target, source, dimensions } of mappings) {
+        const { width, height } = dimensions ?? target;
+        const rgb565Result = await imageToRgb565(source, width, height, { resize: !dimensions, grayscale: false });
         if (!rgb565Result) throw new Error(`Failed to process ${source.name}`);
-        replacements.push({ imageName: target.name, width: target.width, height: target.height, offset: target.offset!, rgb565Data: rgb565Result.rgb565Data });
+        replacements.push({ imageName: target.name, width, height, offset: target.offset!, rgb565Data: rgb565Result.rgb565Data });
       }
       await new Promise<void>((resolve, reject) => {
         const handler = (e: MessageEvent) => {
-          const { type, id, error } = e.data;
+          const { type, id, error, result } = e.data;
           if (id === "replaceSequence") {
             if (type === "progress") return;
             this.worker!.removeEventListener("message", handler);
             if (type === "success") {
-              for (const r of replacements) {
+              for (const r of result.results) {
+                const current = this.imageData;
+                if (current && current.name === r.imageName) {
+                  this.imageData = { ...current, rgb565Data: r.rgb565Data };
+                }
                 if (!this.replacedImages.includes(r.imageName)) this.replacedImages = [...this.replacedImages, r.imageName];
               }
-              this.statusMessage = `Successfully replaced ${replacements.length} images`;
-              resolve();
+              this.statusMessage = `Replaced ${result.successCount} of ${replacements.length} images`;
+              if (result.successCount === replacements.length) resolve();
+              else reject(new Error(this.statusMessage));
             } else reject(new Error(error || "Worker failed to replace sequence"));
           }
         };
         this.worker!.addEventListener("message", handler);
-        this.worker!.postMessage({ type: "replaceImages", id: "replaceSequence", firmware: new Uint8Array(), images: replacements });
+        this.worker!.postMessage({ type: "replaceImages", id: "replaceSequence", firmware: new Uint8Array(), images: replacements, fullScreenBoot });
       });
     } catch (err) {
       this.showWarningDialog("Sequence Replacement Failed", err instanceof Error ? err.message : String(err));

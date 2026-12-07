@@ -275,7 +275,8 @@
             {:else}
               <div class="tree-count">{searchResults.length} result{searchResults.length !== 1 ? 's' : ''}</div>
               {#each searchResults as node}
-                <div class="tree-row" class:selected={fwState.selectedNode?.data?.name === node.data.name}
+                {@const selectedData = fwState.selectedNode?.data}
+                <div class="tree-row" class:selected={selectedData && 'name' in selectedData && selectedData.name === node.data.name}
                   onclick={() => fwState.handleNodeClick(node)} role="button" tabindex="0"
                   onkeydown={(e) => e.key === 'Enter' && fwState.handleNodeClick(node)}>
                   {node.label}
@@ -389,13 +390,19 @@
           <button class="tbtn" onclick={() => (showSequenceReplacer = true)} disabled={fwState.imageList.length === 0}>
             <i class="fa-solid fa-arrows-rotate"></i> sequence replacer
           </button>
-          <button class="tbtn" onclick={() => (showBootAnimModal = true)} disabled={fwState.imageList.length === 0}>
+          <button class="tbtn" onclick={() => (showBootAnimModal = true)} disabled={fwState.isProcessing || fwState.imageList.length === 0}>
             <i class="fa-solid fa-film"></i> boot animation
           </button>
         </div>
 
         <div class="tg tg-save">
           <div class="tg-label">save</div>
+          {#if fwState.fullScreenBoot}
+            <label>
+              <input type="checkbox" bind:checked={fwState.hideEchoMenuTitle} disabled={fwState.isProcessing} />
+              hide main menu title bar
+            </label>
+          {/if}
           <button class="tbtn tbtn-accent tbtn-save" onclick={() => fwState.exportFirmware()} disabled={fwState.isProcessing}>
             <i class="fa-solid fa-floppy-disk"></i> download .img
           </button>
@@ -502,7 +509,8 @@
 {#if showBootAnimModal}
   <BootAnimationWindow
     imageList={fwState.imageList}
-    onApply={(mappings) => { fwState.handleSequenceReplace(mappings); showBootAnimModal = false; }}
+    fullScreen={fwState.fullScreenBoot}
+    onApply={(mappings) => { fwState.handleSequenceReplace(mappings, fwState.fullScreenBoot); showBootAnimModal = false; }}
     onClose={() => (showBootAnimModal = false)}
   />
 {/if}

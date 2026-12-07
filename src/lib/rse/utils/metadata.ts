@@ -12,10 +12,10 @@
 
 import type { BitmapFileInfo } from '../types/index.js';
 import { readU32LE, findBytes } from './struct.js';
+import { isEchoV200, METADATA_ENTRY_SIZE, ROCK26_ENTRY_SIZE } from './echo-image-resources.js';
 
 // Constants
-export const METADATA_ENTRY_SIZE = 108;
-export const ROCK26_ENTRY_SIZE = 16;
+export { METADATA_ENTRY_SIZE, ROCK26_ENTRY_SIZE };
 export const ROCK26_SIGNATURE = new TextEncoder().encode('ROCK26IMAGERES');
 
 export interface MetadataEntry {
@@ -302,12 +302,11 @@ function buildBitmapListFromRock26Index(
 	if (count === 0 || count > 100000) return [];
 
 	const INDEX_START = rock26Offset + 0x20;
-	const ENTRY = 16;
 	const files: BitmapFileInfo[] = [];
 
 	for (let i = 0; i < count; i++) {
-		const base = INDEX_START + i * ENTRY;
-		if (base + ENTRY > part5Data.length) break;
+		const base = INDEX_START + i * ROCK26_ENTRY_SIZE;
+		if (base + ROCK26_ENTRY_SIZE > part5Data.length) break;
 
 		const w      = part5Data[base]     | (part5Data[base + 1] << 8);
 		const h      = part5Data[base + 2] | (part5Data[base + 3] << 8);
@@ -338,6 +337,9 @@ export function buildBitmapListFromMetadata(
 ): BitmapFileInfo[] {
 	const part5Offset = readU32LE(firmwareData, 0x14c);
 	const part5Size = readU32LE(firmwareData, 0x150);
+	if (isEchoV200(firmwareData)) {
+		return buildBitmapListFromRock26Index(firmwareData.subarray(part5Offset, part5Offset + part5Size), 0, includeOffset);
+	}
 	const part5Data = firmwareData.slice(part5Offset, part5Offset + part5Size);
 
 	const rock26Offset = findBytes(part5Data, ROCK26_SIGNATURE);

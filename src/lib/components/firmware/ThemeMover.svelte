@@ -1,5 +1,6 @@
 <script lang="ts">
   import { buildBitmapListFromMetadata } from '$lib/rse/utils/metadata';
+  import { isEchoV200, rebuildEchoImageResources } from '$lib/rse/utils/echo-image-resources';
   import { readU32LE } from '$lib/rse/utils/struct';
 
   interface Props {
@@ -102,7 +103,9 @@
     const skipped: string[] = [];
     const failed: string[] = [];
 
-    const patched = new Uint8Array(firmwareB);
+    const rebuild = isEchoV200(firmwareB);
+    const replacements = new Map<number, { width: number; height: number; data: Uint8Array }>();
+    let patched = rebuild ? firmwareB : new Uint8Array(firmwareB);
     const part5OffsetB = readU32LE(patched, 0x14c);
     const part5SizeB = readU32LE(patched, 0x150);
 
@@ -145,8 +148,22 @@
         continue;
       }
 
-      patched.set(pixels.subarray(0, size), actualOffsetB);
+      if (rebuild) {
+        const id = Number(imgB.name.slice(4, 8));
+        replacements.set(id, { width: imgB.width, height: imgB.height, data: pixels });
+      } else {
+        patched.set(pixels.subarray(0, size), actualOffsetB);
+      }
       moved.push(imgA.name);
+    }
+
+    if (rebuild && replacements.size > 0) {
+      try {
+        patched = rebuildEchoImageResources(patched, replacements);
+      } catch (error) {
+        moved.length = 0;
+        failed.push(error instanceof Error ? error.message : String(error));
+      }
     }
 
     progressPct = 100;

@@ -14,6 +14,15 @@ import {
 } from "$lib/rse/utils/tofu-font";
 import { detectTofu } from "$lib/rse/utils/tofu-detector";
 import { imageToRgb565 } from "$lib/rse/utils/bitmap";
+import { ECHO_DEFAULT_SLOT_BUDGET, isEchoMenuTitleHidden, setEchoMenuTitleHidden } from "$lib/rse/utils/echo-image-resources";
+import {
+  isEchoMenuTransitionPatched,
+  MENU_ANIMATION_ATLAS_HEIGHT,
+  MENU_TRANSITION_FILES,
+  MENU_TRANSITION_HEIGHT,
+  MENU_TRANSITION_WIDTH,
+  rebuildEchoMenuTransition,
+} from "$lib/rse/utils/echo-menu-transition";
 import { UNICODE_RANGES } from "$lib/rse/utils/unicode-ranges";
 import { debugMode, debugAnimationComplete } from "$lib/stores";
 import { extractThemeColors, type ColorWrite } from "$lib/rse/theme";
@@ -91,6 +100,12 @@ export class FirmwareState {
   treeNodes = $state<TreeNode[]>([]);
 
   imageList = $state<BitmapFileInfo[]>([]);
+  fullScreenBoot = $state(false);
+  hideEchoMenuTitle = $state(false);
+  allowOversizedEcho = $state(false);
+  menuTransitionZip = $state<File | null>(null);
+  generateMenuCrossfade = $state(false);
+  hasEchoMenuTransition = $derived(!!this.originalFirmwareData && isEchoMenuTransitionPatched(this.originalFirmwareData));
   firmwareType = $state<'echo' | 'mini' | 'unknown'>('unknown');
   deviceColor = $state('black');
   loadedFileName = $state('firmware');
@@ -199,6 +214,7 @@ export class FirmwareState {
 
       if (type === "success") {
         if (id === "analyze") {
+          this.fullScreenBoot = e.data.fullScreenBoot === true;
           if (this._pendingFlacOperation) {
             // FLAC unlock/edit in progress - handle completion specially
             // Don't clear the flag yet - it will be cleared after listImages completes
@@ -298,6 +314,22 @@ export class FirmwareState {
       } else if (type === "error") {
         this.statusMessage = `Error: ${error}`;
         this.isProcessing = false;
+      }
+
+      if (type === "success" && result?.updatedImages) {
+        const images = result.updatedImages as BitmapFileInfo[];
+        if (this.selectedNode?.type === "image") {
+          const currentName = (this.selectedNode.data as BitmapFileInfo).name;
+          const updated = images[this.imageList.findIndex(img => img.name === currentName)];
+          if (updated?.name === currentName) {
+            this.selectedNode = { ...this.selectedNode, data: updated };
+          } else {
+            this.selectedNode = null;
+            this.imageData = null;
+          }
+        }
+        this.imageList = images;
+        void this.buildImageTree(images, false);
       }
     };
 
@@ -406,7 +438,7 @@ export class FirmwareState {
     ];
   }
 
-  async buildImageTree(images: BitmapFileInfo[]) {
+  async buildImageTree(images: BitmapFileInfo[], refreshColors = true) {
     const fwType = this.firmwareType;
 
     // ── Mini: flat list with real BMP names ──
@@ -715,7 +747,7 @@ export class FirmwareState {
     }
 
     // Build color tree after images (last async operation)
-    await this.buildColorTree();
+    if (refreshColors) await this.buildColorTree();
   }
 
   async buildColorTree() {
@@ -1152,6 +1184,10 @@ export class FirmwareState {
   }
 
   async loadFirmware(file: File) {
+    this.fullScreenBoot = false;
+    this.allowOversizedEcho = false;
+    this.menuTransitionZip = null;
+    this.generateMenuCrossfade = false;
     this.isProcessing = true;
     this.progress = 10;
     this.statusMessage = `Loading ${file.name}...`;
@@ -1160,6 +1196,7 @@ export class FirmwareState {
     try {
       const arrayBuffer = await file.arrayBuffer();
       const firmwareData = new Uint8Array(arrayBuffer);
+      this.hideEchoMenuTitle = isEchoMenuTitleHidden(firmwareData);
       this.originalFirmwareData = new Uint8Array(arrayBuffer);
 
       this.replacedImages = [];
@@ -1184,6 +1221,11 @@ export class FirmwareState {
   }
 
   loadFirmwareFromBuffer(firmwareData: Uint8Array, filename: string) {
+    this.fullScreenBoot = false;
+    this.allowOversizedEcho = false;
+    this.menuTransitionZip = null;
+    this.generateMenuCrossfade = false;
+    this.hideEchoMenuTitle = isEchoMenuTitleHidden(firmwareData);
     this.isProcessing = true;
     this.progress = 10;
     this.statusMessage = `Loading ${filename}...`;
@@ -1476,7 +1518,7 @@ export class FirmwareState {
 
     await new Promise<void>((resolve) => {
       const handler = (e: MessageEvent) => {
-        const { type, id, result } = e.data;
+        const { type, id, result, error } = e.data;
         if (id === "replaceImages") {
           if (type === "success") {
             this.worker!.removeEventListener("message", handler);
@@ -1503,7 +1545,7 @@ export class FirmwareState {
             resolve();
           } else if (type === "error") {
             this.worker!.removeEventListener("message", handler);
-            this.showWarningDialog("Replacement Error", `Failed to replace images: ${result}`);
+            this.showWarningDialog("Replacement Error", `Failed to replace images: ${error}`);
             this.isProcessing = false;
             resolve();
           }
@@ -1514,6 +1556,7 @@ export class FirmwareState {
         type: "replaceImages",
         id: "replaceImages",
         firmware: new Uint8Array(),
+        allowOversizedEcho: this.allowOversizedEcho,
         images: replacements.map((r) => ({
           imageName: r.image.name,
           width: r.image.width,
@@ -1531,11 +1574,48 @@ export class FirmwareState {
 
     try {
       // Get firmware from worker (single source of truth)
-      const firmwareData = await this.getFirmwareFromWorker();
+      let firmwareData = await this.getFirmwareFromWorker();
+      if (this.menuTransitionZip) {
+        this.statusMessage = "Building menu transitions...";
+        const { default: JSZip } = await import("jszip");
+        const zip = await JSZip.loadAsync(await this.menuTransitionZip.arrayBuffer());
+        const strips: Uint8Array[] = [];
+        for (const name of MENU_TRANSITION_FILES) {
+          const entry = zip.file(name);
+          if (!entry) throw new Error(`Missing ${name} in the transition ZIP`);
+          const source = new File([await entry.async("blob")], name, { type: "image/png" });
+          const png = new DataView(await source.slice(0, 24).arrayBuffer());
+          const height = png.byteLength === 24 && png.getUint32(0) === 0x89504e47
+            && png.getUint32(4) === 0x0d0a1a0a && png.getUint32(12) === 0x49484452
+            && png.getUint32(16) === MENU_TRANSITION_WIDTH ? png.getUint32(20) : 0;
+          if (height !== MENU_TRANSITION_HEIGHT && height !== MENU_ANIMATION_ATLAS_HEIGHT) {
+            throw new Error(`${name} must be a 480×120 or 480×1312 PNG`);
+          }
+          const image = await imageToRgb565(source, MENU_TRANSITION_WIDTH, height);
+          if (!image) throw new Error(`Could not read ${name}`);
+          strips.push(image.rgb565Data);
+        }
+        firmwareData = rebuildEchoMenuTransition(firmwareData, strips, this.allowOversizedEcho);
+      } else if (this.generateMenuCrossfade) {
+        this.statusMessage = "Generating eight-frame menu transitions...";
+        firmwareData = rebuildEchoMenuTransition(firmwareData, 'crossfade', this.allowOversizedEcho);
+      } else if (this.fullScreenBoot && !isEchoMenuTransitionPatched(firmwareData) &&
+        (this.hideEchoMenuTitle || isEchoMenuTitleHidden(firmwareData))) {
+        setEchoMenuTitleHidden(firmwareData, this.hideEchoMenuTitle);
+      }
 
-      const filename = `${this.loadedFileName}_modified.img`;
+      const bodySize = firmwareData.length - 4;
+      const oversized = this.fullScreenBoot && bodySize > ECHO_DEFAULT_SLOT_BUDGET;
+      if (oversized && !this.allowOversizedEcho) {
+        throw new Error("Enable oversized IMG export in Save to export this image.");
+      }
+      const sizeLabel = `${bodySize / 0x100000} MiB`;
+      const suffix = oversized ? `_experimental_${sizeLabel.replace(" ", "")}` : "_modified";
+      const filename = `${this.loadedFileName}${suffix}.img`;
       await fileIO.writeFile(filename, firmwareData);
-      this.statusMessage = `Firmware exported as ${filename}`;
+      this.statusMessage = oversized
+        ? `Experimental ${sizeLabel} IMG exported. Hardware compatibility is uncertain.`
+        : `Firmware exported as ${filename}`;
     } catch (err) {
       this.showWarningDialog("Export Error", `Failed to export firmware: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -1852,33 +1932,45 @@ export class FirmwareState {
     }
   }
 
-  async handleSequenceReplace(mappings: { target: BitmapFileInfo; source: File }[]) {
+  async handleSequenceReplace(
+    mappings: { target: BitmapFileInfo; source: File; dimensions?: { width: number; height: number } }[],
+    fullScreenBoot = false,
+  ) {
     this.isProcessing = true;
     this.statusMessage = `Processing ${mappings.length} images...`;
     const replacements: SequenceReplacement[] = [];
     try {
-      for (const { target, source } of mappings) {
-        const rgb565Result = await imageToRgb565(source, target.width, target.height, { resize: true, grayscale: false });
+      for (const { target, source, dimensions } of mappings) {
+        const { width, height } = dimensions ?? target;
+        const rgb565Result = await imageToRgb565(source, width, height, { resize: !dimensions, grayscale: false });
         if (!rgb565Result) throw new Error(`Failed to process ${source.name}`);
-        replacements.push({ imageName: target.name, width: target.width, height: target.height, offset: target.offset!, rgb565Data: rgb565Result.rgb565Data });
+        replacements.push({ imageName: target.name, width, height, offset: target.offset!, rgb565Data: rgb565Result.rgb565Data });
       }
       await new Promise<void>((resolve, reject) => {
         const handler = (e: MessageEvent) => {
-          const { type, id, error } = e.data;
+          const { type, id, error, result } = e.data;
           if (id === "replaceSequence") {
             if (type === "progress") return;
             this.worker!.removeEventListener("message", handler);
             if (type === "success") {
-              for (const r of replacements) {
+              for (const r of result.results) {
+                const current = this.imageData;
+                if (current && current.name === r.imageName) {
+                  this.imageData = { ...current, rgb565Data: r.rgb565Data };
+                }
                 if (!this.replacedImages.includes(r.imageName)) this.replacedImages = [...this.replacedImages, r.imageName];
               }
-              this.statusMessage = `Successfully replaced ${replacements.length} images`;
-              resolve();
+              this.statusMessage = `Replaced ${result.successCount} of ${replacements.length} images`;
+              if (result.successCount === replacements.length) resolve();
+              else reject(new Error(this.statusMessage));
             } else reject(new Error(error || "Worker failed to replace sequence"));
           }
         };
         this.worker!.addEventListener("message", handler);
-        this.worker!.postMessage({ type: "replaceImages", id: "replaceSequence", firmware: new Uint8Array(), images: replacements });
+        this.worker!.postMessage({
+          type: "replaceImages", id: "replaceSequence", firmware: new Uint8Array(),
+          images: replacements, fullScreenBoot, allowOversizedEcho: this.allowOversizedEcho,
+        });
       });
     } catch (err) {
       this.showWarningDialog("Sequence Replacement Failed", err instanceof Error ? err.message : String(err));
@@ -1910,7 +2002,10 @@ export class FirmwareState {
           }
         };
         this.worker!.addEventListener("message", handler);
-        this.worker!.postMessage({ type: "replaceImages", id: "replaceSingleImage", firmware: new Uint8Array(), images: [replacement] });
+        this.worker!.postMessage({
+          type: "replaceImages", id: "replaceSingleImage", firmware: new Uint8Array(),
+          images: [replacement], allowOversizedEcho: this.allowOversizedEcho,
+        });
       });
     } catch (err) {
       this.showWarningDialog("Replacement Failed", `Failed to process ${file.name}: ${err instanceof Error ? err.message : String(err)}`);

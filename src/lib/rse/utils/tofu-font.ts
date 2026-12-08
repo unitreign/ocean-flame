@@ -152,7 +152,7 @@ export async function loadTofuFont(): Promise<void> {
 
   try {
     // Fetch Adobe NotDef font file
-    const response = await fetch("/AND-Regular.ttf");
+    const response = await fetch(`${import.meta.env.BASE_URL}AND-Regular.ttf`);
     if (!response.ok) {
       throw new Error(
         `Failed to fetch Adobe NotDef font: ${response.statusText}`,

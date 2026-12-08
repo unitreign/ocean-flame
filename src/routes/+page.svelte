@@ -275,7 +275,8 @@
             {:else}
               <div class="tree-count">{searchResults.length} result{searchResults.length !== 1 ? 's' : ''}</div>
               {#each searchResults as node}
-                <div class="tree-row" class:selected={fwState.selectedNode?.data?.name === node.data.name}
+                {@const selectedData = fwState.selectedNode?.data}
+                <div class="tree-row" class:selected={selectedData && 'name' in selectedData && selectedData.name === node.data.name}
                   onclick={() => fwState.handleNodeClick(node)} role="button" tabindex="0"
                   onkeydown={(e) => e.key === 'Enter' && fwState.handleNodeClick(node)}>
                   {node.label}
@@ -389,13 +390,50 @@
           <button class="tbtn" onclick={() => (showSequenceReplacer = true)} disabled={fwState.imageList.length === 0}>
             <i class="fa-solid fa-arrows-rotate"></i> sequence replacer
           </button>
-          <button class="tbtn" onclick={() => (showBootAnimModal = true)} disabled={fwState.imageList.length === 0}>
+          <button class="tbtn" onclick={() => (showBootAnimModal = true)} disabled={fwState.isProcessing || fwState.imageList.length === 0}>
             <i class="fa-solid fa-film"></i> boot animation
           </button>
         </div>
 
         <div class="tg tg-save">
           <div class="tg-label">save</div>
+          {#if fwState.fullScreenBoot}
+            <label>
+              <input type="checkbox" bind:checked={fwState.allowOversizedEcho} disabled={fwState.isProcessing}
+                aria-describedby={fwState.allowOversizedEcho ? 'echo-oversized-note' : undefined} />
+              allow IMG larger than 40 MiB
+            </label>
+            {#if fwState.allowOversizedEcho}
+              <small id="echo-oversized-note">Experimental. Larger images can move the backup slot. Hardware compatibility and rollback are uncertain.</small>
+            {/if}
+            {#if !fwState.hasEchoMenuTransition && !fwState.menuTransitionZip && !fwState.generateMenuCrossfade}
+              <label>
+                <input type="checkbox" bind:checked={fwState.hideEchoMenuTitle} disabled={fwState.isProcessing} />
+                hide main menu title bar
+              </label>
+            {/if}
+            <label>
+              <input type="checkbox" bind:checked={fwState.generateMenuCrossfade}
+                disabled={fwState.isProcessing || !!fwState.menuTransitionZip} />
+              generate 8-frame menu crossfades
+            </label>
+            <label class="menu-transition-option">
+              <span class="tg-label">experimental menu transitions</span>
+              <input type="file" accept=".zip" disabled={fwState.isProcessing}
+                aria-describedby="menu-transition-format"
+                onchange={(event) => {
+                  fwState.menuTransitionZip = event.currentTarget.files?.[0] ?? null;
+                  if (fwState.menuTransitionZip) fwState.generateMenuCrossfade = false;
+                  event.currentTarget.value = '';
+                }} />
+            </label>
+            <small id="menu-transition-format">Custom ZIP with 01.png–06.png at the root. Use 480×1312 PNGs for eight frames or 480×120 for one frame. Transitions hide the menu title bar.</small>
+            {#if fwState.menuTransitionZip}
+              <button class="tbtn" disabled={fwState.isProcessing} onclick={() => (fwState.menuTransitionZip = null)}>
+                Remove {fwState.menuTransitionZip.name}
+              </button>
+            {/if}
+          {/if}
           <button class="tbtn tbtn-accent tbtn-save" onclick={() => fwState.exportFirmware()} disabled={fwState.isProcessing}>
             <i class="fa-solid fa-floppy-disk"></i> download .img
           </button>
@@ -502,7 +540,8 @@
 {#if showBootAnimModal}
   <BootAnimationWindow
     imageList={fwState.imageList}
-    onApply={(mappings) => { fwState.handleSequenceReplace(mappings); showBootAnimModal = false; }}
+    fullScreen={fwState.fullScreenBoot}
+    onApply={(mappings) => { fwState.handleSequenceReplace(mappings, fwState.fullScreenBoot); showBootAnimModal = false; }}
     onClose={() => (showBootAnimModal = false)}
   />
 {/if}
@@ -816,6 +855,8 @@
   .tbtn-sm { font-size: 11px; justify-content: center; border: 1px solid var(--border); border-radius: 3px; padding: 5px 8px; }
   .tbtn-sm:hover:not(:disabled) { border-color: var(--text-dim); }
   .tbtn-save { font-size: 13px; padding: 10px 0; letter-spacing: 0.2px; }
+  .menu-transition-option { display: grid; gap: 5px; }
+  .menu-transition-option input { width: 100%; }
 
   .import-drop {
     border: 1px dashed var(--border); border-radius: 3px; padding: 8px 10px;

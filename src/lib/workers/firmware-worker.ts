@@ -14,6 +14,10 @@ import {
 import { type PixelData } from "../rse/types";
 import { validateBitmapData, encodeV8 } from "../rse/utils/font-encoder";
 import { buildBitmapListFromMetadata } from "../rse/utils/metadata";
+import {
+  BOOT_FRAME_IDS, BOOT_WIDTH, BOOT_HEIGHT, isEchoV200, parseEchoImageResources,
+  rebuildEchoImageResources, updateEchoImageChecksum,
+} from "../rse/utils/echo-image-resources";
 import { convertToBmp, isValidFontData } from "../rse/utils/bitmap";
 import { TOFU_PADDING } from "../rse/utils/glyph-renderer";
 import { TofuDetector } from "../rse/utils/tofu-detection";
@@ -207,6 +211,8 @@ interface WorkerRequest {
   height?: number;
   offset?: number;
   rgb565Data?: Uint8Array; // Pre-converted RGB565 data
+  fullScreenBoot?: boolean;
+  allowOversizedEcho?: boolean;
   images?: Array<{
     // For batch replacement
     imageName: string;
@@ -272,6 +278,7 @@ interface ReplaceImagesResult {
   notFound: string[];
   dimensionMismatch: string[];
   replaceError: string[];
+  updatedImages?: BitmapFileInfo[];
   results: Array<{
     imageName: string;
     rgb565Data: Uint8Array;
@@ -322,6 +329,7 @@ type WorkerResponse =
 
 // Firmware data cache
 let firmwareData: Uint8Array | null = null;
+let echoV200 = false;
 let SMALL_BASE = 0;
 let LARGE_BASE = 0;
 let LOOKUP_TABLE = 0x080000;
@@ -681,6 +689,8 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>): Promise<void> => {
     switch (type) {
       case "analyze": {
         firmwareData = firmware;
+        echoV200 = isEchoV200(firmware);
+        if (echoV200) parseEchoImageResources(firmware);
 
         // Detect SMALL_BASE
         const config_78 = readU16LE(firmware, 0x78);
@@ -705,7 +715,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>): Promise<void> => {
         }
         LARGE_BASE = largeBase;
 
-        self.postMessage({ type: "success", id, result: [] });
+        self.postMessage({ type: "success", id, result: [], fullScreenBoot: echoV200 });
         break;
       }
 
@@ -1034,15 +1044,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>): Promise<void> => {
           return;
         }
 
-        const { images } = e.data as WorkerRequest & {
-          images: Array<{
-            imageName: string;
-            width: number;
-            height: number;
-            offset: number;
-            rgb565Data: Uint8Array;
-          }>;
-        };
+        const { images, fullScreenBoot, allowOversizedEcho } = e.data;
 
         if (!images || images.length === 0) {
           self.postMessage({
@@ -1051,6 +1053,49 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>): Promise<void> => {
             error: "No images to replace",
           });
           return;
+        }
+
+        if (fullScreenBoot && !echoV200) {
+          throw new Error("Full-screen boot animation requires SNOWSKY ECHO V2.0.0");
+        }
+        if (echoV200) {
+          const currentImages = buildBitmapListFromMetadata(firmwareData, true);
+          const replacements = new Map<number, { width: number; height: number; data: Uint8Array }>();
+          const ids = images.map(({ imageName, width, height, offset, rgb565Data }) => {
+            const resourceId = Number(/^IMG_(\d{4})_/.exec(imageName)?.[1]);
+            const target = currentImages[resourceId];
+            const validDimensions = fullScreenBoot
+              ? width === BOOT_WIDTH && height === BOOT_HEIGHT
+              : width === target?.width && height === target?.height;
+            if (!target || target.name !== imageName || target.offset !== offset
+              || !validDimensions || replacements.has(resourceId)) {
+              throw new Error(`Invalid or stale image target: ${imageName}`);
+            }
+            replacements.set(resourceId, { width, height, data: rgb565Data });
+            return resourceId;
+          });
+          if (fullScreenBoot && (replacements.size !== BOOT_FRAME_IDS.length
+            || !BOOT_FRAME_IDS.every(frame => replacements.has(frame)))) {
+            throw new Error("Expected all 35 boot frames (IDs 10–44)");
+          }
+
+          firmwareData = rebuildEchoImageResources(firmwareData, replacements, allowOversizedEcho);
+          const updatedImages = buildBitmapListFromMetadata(firmwareData, true);
+          const layoutChanged = updatedImages.some((img, i) =>
+            img.offset !== currentImages[i].offset || img.name !== currentImages[i].name);
+          const result: ReplaceImagesResult = {
+            successCount: images.length,
+            notFound: [],
+            dimensionMismatch: [],
+            replaceError: [],
+            results: ids.map((resourceId, i) => ({
+              imageName: updatedImages[resourceId].name,
+              rgb565Data: images[i].rgb565Data,
+            })),
+            ...(layoutChanged && { updatedImages }),
+          };
+          self.postMessage({ type: "success", id, result });
+          break;
         }
 
         const results: Array<{ imageName: string; rgb565Data: Uint8Array }> =
@@ -1145,6 +1190,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>): Promise<void> => {
           return;
         }
 
+        if (echoV200) updateEchoImageChecksum(firmwareData);
         // Return the modified firmware data
         self.postMessage({
           type: "success",
@@ -1283,7 +1329,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>): Promise<void> => {
           console.log("[analyzeFonts] User font loaded:", fontFamily);
 
           // Load tofu font for fallback rendering
-          const tofuResponse = await fetch("/AND-Regular.ttf");
+          const tofuResponse = await fetch(`${import.meta.env.BASE_URL}AND-Regular.ttf`);
           if (!tofuResponse.ok) {
             throw new Error(`Failed to fetch tofu font: ${tofuResponse.statusText}`);
           }
@@ -1461,7 +1507,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>): Promise<void> => {
           console.log("[replaceFontsWorker] User font loaded:", fontFamily);
 
           // Load tofu font for detection (fetch from server)
-          const tofuResponse = await fetch("/AND-Regular.ttf");
+          const tofuResponse = await fetch(`${import.meta.env.BASE_URL}AND-Regular.ttf`);
           if (!tofuResponse.ok) {
             throw new Error(`Failed to fetch tofu font: ${tofuResponse.status} ${tofuResponse.statusText}`);
           }

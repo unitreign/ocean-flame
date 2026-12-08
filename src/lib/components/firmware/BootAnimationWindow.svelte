@@ -1,54 +1,18 @@
 <script lang="ts">
   import type { BitmapFileInfo } from '../../rse/types';
+  import { BOOT_FRAME_IDS, BOOT_WIDTH, BOOT_HEIGHT } from '../../rse/utils/echo-image-resources';
   import { extractFrames } from '../../rse/utils/video-extractor';
+  import { onDestroy } from 'svelte';
   import LoadingWindow from '../98css/LoadingWindow.svelte';
 
   interface Props {
     imageList: BitmapFileInfo[];
-    onApply: (mappings: { target: BitmapFileInfo; source: File }[]) => void;
+    fullScreen: boolean;
+    onApply: (mappings: { target: BitmapFileInfo; source: File; dimensions?: { width: number; height: number } }[]) => void;
     onClose: () => void;
   }
 
-  let { imageList, onApply, onClose }: Props = $props();
-
-  // Exact frame dimensions from firmware
-  const BOOT_FRAMES = [
-    { idx: 10,  w: 480, h: 222 },
-    { idx: 11,  w: 312, h: 171 },
-    { idx: 12,  w: 318, h: 174 },
-    { idx: 13,  w: 328, h: 174 },
-    { idx: 14,  w: 325, h: 181 },
-    { idx: 15,  w: 319, h: 176 },
-    { idx: 16,  w: 311, h: 176 },
-    { idx: 17,  w: 311, h: 190 },
-    { idx: 18,  w: 313, h: 178 },
-    { idx: 19,  w: 305, h: 171 },
-    { idx: 20,  w: 315, h: 174 },
-    { idx: 21,  w: 318, h: 174 },
-    { idx: 22,  w: 319, h: 168 },
-    { idx: 23,  w: 319, h: 176 },
-    { idx: 24,  w: 312, h: 165 },
-    { idx: 25,  w: 408, h: 166 },
-    { idx: 26,  w: 368, h: 161 },
-    { idx: 27,  w: 343, h: 165 },
-    { idx: 28,  w: 294, h: 156 },
-    { idx: 29,  w: 309, h: 150 },
-    { idx: 30,  w: 338, h: 150 },
-    { idx: 31,  w: 353, h: 152 },
-    { idx: 32,  w: 384, h: 155 },
-    { idx: 33,  w: 417, h: 151 },
-    { idx: 34,  w: 373, h: 149 },
-    { idx: 35,  w: 399, h: 215 },
-    { idx: 36,  w: 415, h: 215 },
-    { idx: 37,  w: 408, h: 220 },
-    { idx: 38,  w: 403, h: 220 },
-    { idx: 39,  w: 394, h: 219 },
-    { idx: 40,  w: 396, h: 217 },
-    { idx: 41,  w: 393, h: 217 },
-    { idx: 42,  w: 372, h: 219 },
-    { idx: 43,  w: 387, h: 219 },
-    { idx: 44,  w: 480, h: 222 },
-  ];
+  let { imageList, fullScreen, onApply, onClose }: Props = $props();
 
   const ZONES = [
     { id: 'center76',  label: 'true center 76×76',       x: 202, y: 73, w: 76,  h: 76  },
@@ -57,94 +21,74 @@
     { id: 'centered108', label: 'mirrored safe 108×149', x: 186, y: 0,  w: 108, h: 149 },
   ];
   let selectedZoneId = $state('center76');
-  const zone = $derived(ZONES.find(z => z.id === selectedZoneId) ?? ZONES[0]);
+  const fullScreenZone = { x: 0, y: 0, w: BOOT_WIDTH, h: BOOT_HEIGHT };
+  const zone = $derived(fullScreen ? fullScreenZone : ZONES.find(z => z.id === selectedZoneId) ?? ZONES[0]);
 
-  // ── Placement within zone ──
-  let contentOffsetX = $state(0);
-  let contentOffsetY = $state(0);
-  let contentW = $state(76);
-  let contentH = $state(76);
+  interface Placement { x: number; y: number; size: number; stretch: boolean; }
+  let sharedPlacement = $state<Placement>({ x: 0, y: 0, size: 100, stretch: false });
+  let framePlacements = $state<Record<number, Placement>>({});
+  let editFrame = $state(-1);
   let srcAspect = $state(1);
-  let stretchMode = $state(false);
+  const placement = $derived(framePlacements[editFrame] ?? sharedPlacement);
+  const content = $derived(placementRect(placement));
 
-  // Drag state — plain vars, no reactivity needed
-  let dragActive = false;
-  let dragStart = { mx: 0, my: 0, ox: 0, oy: 0 };
-  let editorEl: HTMLDivElement | null = null;
-
-  const EDITOR_MAX_W = 226;
-  const EDITOR_PAD = 3; // padding inside placement-editor so borders never clip
-  const EDITOR_INNER = EDITOR_MAX_W - EDITOR_PAD * 2;
-  const editorScale = $derived(EDITOR_INNER / Math.max(zone.w, 1));
-  const editorPxH = $derived(Math.floor(zone.h * editorScale) + EDITOR_PAD * 2);
-  const editorInnerH = $derived(editorPxH - EDITOR_PAD * 2);
-  const contentPxL = $derived(EDITOR_PAD + Math.floor(contentOffsetX * editorScale));
-  const contentPxT = $derived(EDITOR_PAD + Math.floor(contentOffsetY * editorScale));
-  const contentPxW = $derived(Math.min(EDITOR_INNER - 1, Math.round(contentW * editorScale)));
-  const contentPxH = $derived(Math.min(editorInnerH - 1, Math.round(contentH * editorScale)));
-  let sizeSlider = $state(100);
-
-  function fitToZone() {
-    // Use only local vars — never read $state contentW/contentH inside this function
-    // because it is called from $effect and Svelte 5 tracks every $state read
-    let w: number, h: number;
-    if (stretchMode) {
-      w = zone.w; h = zone.h;
-    } else {
-      const za = zone.w / zone.h;
-      if (srcAspect >= za) { w = zone.w; h = Math.max(1, Math.round(zone.w / srcAspect)); }
-      else { h = zone.h; w = Math.max(1, Math.round(zone.h * srcAspect)); }
-    }
-    contentW = w;
-    contentH = h;
-    contentOffsetX = Math.round((zone.w - w) / 2);
-    contentOffsetY = Math.round((zone.h - h) / 2);
-    sizeSlider = Math.round(w / Math.max(zone.w, 1) * 100);
+  function contentSize(size: number, stretch: boolean) {
+    const fitWidth = stretch ? zone.w : Math.min(zone.w, zone.h * srcAspect);
+    const fitHeight = stretch ? zone.h : Math.min(zone.h, zone.w / srcAspect);
+    return { w: Math.max(1, Math.round(fitWidth * size / 100)), h: Math.max(1, Math.round(fitHeight * size / 100)) };
   }
 
-  function clampPlacement() {
-    contentOffsetX = Math.max(0, Math.min(zone.w - contentW, contentOffsetX));
-    contentOffsetY = Math.max(0, Math.min(zone.h - contentH, contentOffsetY));
+  function placementRect(value: Placement) {
+    const { w, h } = contentSize(value.size, value.stretch);
+    return {
+      x: Math.max(0, Math.min(zone.w - w, value.x)),
+      y: Math.max(0, Math.min(zone.h - h, value.y)),
+      w, h,
+    };
+  }
+
+  function updatePlacement(changes: Partial<Placement>) {
+    const next = { ...placement, ...changes };
+    const { x, y } = placementRect(next);
+    if (editFrame < 0) sharedPlacement = { ...next, x, y };
+    else framePlacements[editFrame] = { ...next, x, y };
+  }
+
+  function fitToZone(stretch = placement.stretch) {
+    const { w, h } = contentSize(100, stretch);
+    updatePlacement({ size: 100, stretch, x: Math.round((zone.w - w) / 2), y: Math.round((zone.h - h) / 2) });
   }
 
   function initFromBitmap(bitmap: ImageBitmap) {
     srcAspect = bitmap.width / bitmap.height;
+    framePlacements = {};
+    editFrame = -1;
     fitToZone();
   }
 
-  $effect(() => { zone.w; zone.h; stretchMode; fitToZone(); });
+  let dragStart: { mx: number; my: number; x: number; y: number } | null = null;
+  const EDITOR_PAD = 3;
+  const EDITOR_WIDTH = 226;
+  const editorScale = $derived((EDITOR_WIDTH - EDITOR_PAD * 2) / zone.w);
+  const editorPxH = $derived(Math.round(zone.h * editorScale) + EDITOR_PAD * 2);
 
-  // ── Size slider ──
-  function setSize(pct: number) {
-    const nw = Math.max(8, Math.round(zone.w * pct / 100));
-    contentW = Math.min(zone.w - contentOffsetX, nw);
-    if (!stretchMode && srcAspect > 0) {
-      contentH = Math.max(8, Math.min(zone.h - contentOffsetY, Math.round(contentW / srcAspect)));
-    } else {
-      contentH = Math.max(8, Math.min(zone.h - contentOffsetY, Math.round(zone.h * pct / 100)));
-    }
-    clampPlacement();
-  }
-
-  // ── Drag to move (pointer capture on editor element) ──
   function onEditorPointerDown(e: PointerEvent) {
     e.preventDefault();
-    dragActive = true;
-    dragStart = { mx: e.clientX, my: e.clientY, ox: contentOffsetX, oy: contentOffsetY };
+    dragStart = { mx: e.clientX, my: e.clientY, x: content.x, y: content.y };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
 
   function onEditorPointerMove(e: PointerEvent) {
-    if (!dragActive) return;
-    const dx = (e.clientX - dragStart.mx) / editorScale;
-    const dy = (e.clientY - dragStart.my) / editorScale;
-    contentOffsetX = Math.max(0, Math.min(zone.w - contentW, Math.round(dragStart.ox + dx)));
-    contentOffsetY = Math.max(0, Math.min(zone.h - contentH, Math.round(dragStart.oy + dy)));
+    if (!dragStart) return;
+    updatePlacement({
+      x: Math.round(dragStart.x + (e.clientX - dragStart.mx) / editorScale),
+      y: Math.round(dragStart.y + (e.clientY - dragStart.my) / editorScale),
+    });
   }
 
-  function onEditorPointerUp() { dragActive = false; }
+  function onEditorPointerUp() { dragStart = null; }
 
-    type Mode = 'gif' | 'video' | 'images';
+  type Mode = 'gif' | 'video' | 'images';
   let mode = $state<Mode>('gif');
   let bgColor = $state('#000000');
 
@@ -163,65 +107,55 @@
   let statusMsg = $state('');
   let error = $state('');
   let showPreview = $state(false);
-  let previewCanvases = $state<string[]>([]); // accumulated composited frames as data URLs
+  let previewCanvas = $state<HTMLCanvasElement>();
   let previewPlaying = $state(false);
   let previewFrameIdx = $state(0);
-  let previewTimer: ReturnType<typeof setInterval> | null = null;
+  let previewTimer: ReturnType<typeof setTimeout> | null = null;
 
-  let dropRef: HTMLDivElement;
   let fileInputRef: HTMLInputElement;
 
-  function findTarget(frameIdx: number): BitmapFileInfo | null {
-    const id = frameIdx.toString().padStart(4, '0');
-    return imageList.find(img => img.name.startsWith(`IMG_${id}_`)) ?? null;
-  }
-  const targets = $derived(BOOT_FRAMES.map(f => ({ ...f, info: findTarget(f.idx) })));
-  const allTargetsFound = $derived(targets.every(t => t.info !== null));
-
-  // Effective bitmaps for processing
+  const targets = $derived(BOOT_FRAME_IDS.map(id => {
+    const prefix = 'IMG_' + String(id).padStart(4, '0') + '_';
+    return imageList.find(img => img.name.startsWith(prefix));
+  }));
+  const allTargetsFound = $derived(targets.every(Boolean));
   const effectiveBitmaps = $derived(mode === 'images' ? imageSlots.map(s => s.bitmap) : sourceBitmaps);
+  const framePlan = $derived(effectiveBitmaps.length ? targets.map((target, i) => ({
+    target,
+    width: fullScreen ? BOOT_WIDTH : target?.width ?? BOOT_WIDTH,
+    height: fullScreen ? BOOT_HEIGHT : target?.height ?? BOOT_HEIGHT,
+    bitmap: effectiveBitmaps[Math.floor(i * effectiveBitmaps.length / BOOT_FRAME_IDS.length)],
+    placement: framePlacements[i] ?? sharedPlacement,
+  })) : []);
 
-  // Composite a single frame bitmap into a firmware-sized canvas
-  async function compositeFrame(bitmap: ImageBitmap, frameW: number, frameH: number): Promise<File> {
-    const canvas = document.createElement('canvas');
-    canvas.width = frameW; canvas.height = frameH;
-    const ctx = canvas.getContext('2d')!;
+  function drawFrame(ctx: CanvasRenderingContext2D, frame: (typeof framePlan)[number]) {
+    const { x, y, w, h } = placementRect(frame.placement);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, frame.width, frame.height);
+    ctx.clip();
+    ctx.fillStyle = '#000000';
     ctx.fillStyle = bgColor;
-    ctx.fillRect(0, 0, frameW, frameH);
-    ctx.drawImage(bitmap, zone.x + contentOffsetX, zone.y + contentOffsetY, contentW, contentH);
-    return new Promise(resolve => {
-      canvas.toBlob(blob => resolve(new File([blob!], 'frame.png', { type: 'image/png' })), 'image/png');
-    });
+    ctx.fillRect(0, 0, frame.width, frame.height);
+    ctx.drawImage(frame.bitmap, zone.x + x, zone.y + y, w, h);
+    ctx.restore();
   }
 
-  // Build device-accurate accumulated preview (frame 0 is bg, rest are overlaid at 0,0)
-  async function buildPreview(bitmaps: ImageBitmap[]) {
-    const accCanvas = document.createElement('canvas');
-    accCanvas.width = 480; accCanvas.height = 222;
-    const ctx = accCanvas.getContext('2d')!;
-    const urls: string[] = [];
-
-    for (let i = 0; i < Math.min(bitmaps.length, BOOT_FRAMES.length); i++) {
-      const frame = BOOT_FRAMES[i];
-      // Composite this frame into a temp canvas at frame dims
-      const tmp = document.createElement('canvas');
-      tmp.width = frame.w; tmp.height = frame.h;
-      const tc = tmp.getContext('2d')!;
-      tc.fillStyle = bgColor;
-      tc.fillRect(0, 0, frame.w, frame.h);
-      tc.drawImage(bitmaps[i], zone.x + contentOffsetX, zone.y + contentOffsetY, contentW, contentH);
-      // Overlay onto accumulated canvas at (0,0)
-      ctx.drawImage(tmp, 0, 0);
-      urls.push(accCanvas.toDataURL());
+  $effect(() => {
+    const ctx = previewCanvas?.getContext('2d');
+    if (!ctx || !framePlan.length) return;
+    ctx.clearRect(0, 0, BOOT_WIDTH, BOOT_HEIGHT);
+    for (let i = fullScreen ? previewFrameIdx : 0; i <= previewFrameIdx; i++) {
+      drawFrame(ctx, framePlan[i]);
     }
-    previewCanvases = urls;
-  }
+  });
 
   // ── GIF ──
   async function processGif(file: File) {
     isProcessing = true; progress = 0; statusMsg = 'Decoding GIF…'; error = '';
     try {
-      const { parseGIF, decompressFrames } = await import('https://esm.run/gifuct-js') as any;
+      const gifDecoderUrl = 'https://esm.run/gifuct-js';
+      const { parseGIF, decompressFrames } = await import(/* @vite-ignore */ gifDecoderUrl);
       const buffer = await file.arrayBuffer();
       const gif = parseGIF(new Uint8Array(buffer));
       const frames = decompressFrames(gif, true);
@@ -236,8 +170,6 @@
       }
       sourceBitmaps = bitmaps;
       if (bitmaps.length > 0) initFromBitmap(bitmaps[0]);
-      statusMsg = 'Generating preview…';
-      await buildPreview(bitmaps);
       showPreview = true;
       previewFrameIdx = 0;
       statusMsg = 'Done'; progress = 100;
@@ -254,8 +186,6 @@
       for (const f of files) { bitmaps.push(await createImageBitmap(f)); progress = 80 + Math.round((bitmaps.length/35)*20); }
       sourceBitmaps = bitmaps;
       if (bitmaps.length > 0) initFromBitmap(bitmaps[0]);
-      statusMsg = 'Generating preview…';
-      await buildPreview(bitmaps);
       showPreview = true;
       previewFrameIdx = 0;
       statusMsg = 'Done'; progress = 100;
@@ -276,8 +206,6 @@
     }
     imageSlots = [...imageSlots, ...newSlots].slice(0, 35);
     if (newSlots.length > 0 && imageSlots.length === newSlots.length) initFromBitmap(newSlots[0].bitmap);
-    const previewBitmaps = imageSlots.map(s => s.bitmap);
-    await buildPreview(previewBitmaps);
     showPreview = true;
     previewFrameIdx = 0;
     if (imageSlots.length > 35) error = 'Max 35 images. Extra files were ignored.';
@@ -287,6 +215,7 @@
   function removeSlot(i: number) {
     URL.revokeObjectURL(imageSlots[i].url);
     imageSlots = imageSlots.filter((_, idx) => idx !== i);
+    if (imageSlots.length === 0) stopPlayback();
   }
 
   function moveSlot(from: number, to: number) {
@@ -326,70 +255,78 @@
   }
 
   function clearAll() {
+    stopPlayback();
     imageSlots.forEach(s => URL.revokeObjectURL(s.url));
-    imageSlots = []; sourceBitmaps = []; previewCanvases = []; error = ''; statusMsg = '';
+    imageSlots = [];
+    sourceBitmaps = [];
+    showPreview = false;
+    previewFrameIdx = 0;
+    error = '';
+    statusMsg = '';
   }
 
-  // Rebuild preview when bgColor or zone changes
-  $effect(() => {
-    bgColor; selectedZoneId;
-    const bitmaps = mode === 'images' ? imageSlots.map(s => s.bitmap) : sourceBitmaps;
-    if (bitmaps.length > 0 && showPreview) buildPreview(bitmaps);
-  });
-
-  // Preview playback
-  async function togglePreview() {
-    const bitmaps = mode === 'images' ? imageSlots.map(s => s.bitmap) : sourceBitmaps;
-    if (bitmaps.length === 0) return;
-    if (!showPreview) {
-      showPreview = true;
-      isProcessing = true; statusMsg = 'Building preview…'; progress = 0;
-      await buildPreview(bitmaps);
-      isProcessing = false; progress = 100;
-      previewFrameIdx = 0;
-    } else {
-      showPreview = false;
-      stopPlayback();
-    }
+  function togglePreview() {
+    showPreview = !showPreview;
+    if (!showPreview) stopPlayback();
   }
 
   function startPlayback() {
-    if (previewTimer) clearInterval(previewTimer);
+    stopPlayback();
     previewPlaying = true;
-    previewTimer = setInterval(() => {
-      previewFrameIdx = (previewFrameIdx + 1) % previewCanvases.length;
-    }, 80);
+    function nextFrame() {
+      const delay = !fullScreen ? 80
+        : previewFrameIdx === 0 ? 200
+        : previewFrameIdx === BOOT_FRAME_IDS.length - 1 ? 30 + 36 * 30
+        : 30;
+      previewTimer = setTimeout(() => {
+        previewFrameIdx = (previewFrameIdx + 1) % BOOT_FRAME_IDS.length;
+        nextFrame();
+      }, delay);
+    }
+    nextFrame();
   }
 
   function stopPlayback() {
-    if (previewTimer) { clearInterval(previewTimer); previewTimer = null; }
+    if (previewTimer !== null) clearTimeout(previewTimer);
+    previewTimer = null;
     previewPlaying = false;
   }
 
-  $effect(() => () => { stopPlayback(); imageSlots.forEach(s => URL.revokeObjectURL(s.url)); });
+  onDestroy(() => {
+    if (previewTimer !== null) clearTimeout(previewTimer);
+    imageSlots.forEach(s => URL.revokeObjectURL(s.url));
+  });
 
-  // ── Apply ──
   async function apply() {
-    const bitmaps = mode === 'images' ? imageSlots.map(s => s.bitmap) : sourceBitmaps;
-    if (bitmaps.length === 0 || !allTargetsFound) return;
+    if (!framePlan.length || !allTargetsFound) return;
+    stopPlayback();
     isProcessing = true; progress = 0; statusMsg = 'Compositing frames…';
     try {
-      const mappings: { target: BitmapFileInfo; source: File }[] = [];
-      for (let i = 0; i < BOOT_FRAMES.length; i++) {
-        const frame = BOOT_FRAMES[i];
-        const target = targets[i]?.info;
-        if (!target) continue;
-        const bitmapIdx = Math.floor(i * bitmaps.length / BOOT_FRAMES.length);
-        mappings.push({ target, source: await compositeFrame(bitmaps[bitmapIdx], frame.w, frame.h) });
-        progress = Math.round((i / BOOT_FRAMES.length) * 100);
+      const mappings: Parameters<Props['onApply']>[0] = [];
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d')!;
+      for (const [i, frame] of framePlan.entries()) {
+        const { target, width, height } = frame;
+        if (!target) throw new Error('Missing boot frame');
+        canvas.width = width;
+        canvas.height = height;
+        drawFrame(ctx, frame);
+        const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'));
+        if (!blob) throw new Error('Could not encode boot frame');
+        mappings.push({
+          target,
+          source: new File([blob], 'frame.png', { type: 'image/png' }),
+          ...(fullScreen && { dimensions: { width, height } }),
+        });
+        progress = Math.round(((i + 1) / BOOT_FRAME_IDS.length) * 100);
       }
       onApply(mappings);
-    } catch (e) { error = `Apply failed: ${e instanceof Error ? e.message : String(e)}`; isProcessing = false; }
+    } catch (e) { error = 'Apply failed: ' + (e instanceof Error ? e.message : String(e)); }
+    finally { isProcessing = false; }
   }
 
-  const bitmapCount = $derived(mode === 'images' ? imageSlots.length : sourceBitmaps.length);
-  const canApply = $derived(bitmapCount > 0 && allTargetsFound && !isProcessing);
-  const canPreview = $derived(bitmapCount > 0 && !isProcessing);
+  const canApply = $derived(framePlan.length > 0 && allTargetsFound && !isProcessing);
+  const canPreview = $derived(framePlan.length > 0 && !isProcessing);
 
   function acceptAttr(): string {
     if (mode === 'gif') return '.gif,image/gif';
@@ -402,7 +339,7 @@
   <div class="baw">
     <div class="baw-head">
       <span class="baw-title">boot animation</span>
-      <button class="baw-close" onclick={onClose}><i class="fa-solid fa-xmark"></i></button>
+      <button class="baw-close" aria-label="Close boot animation" onclick={onClose}><i class="fa-solid fa-xmark"></i></button>
     </div>
 
     <div class="baw-body">
@@ -447,7 +384,7 @@
             <input class="bg-swatch" type="color" bind:value={bgColor} />
             <input class="bg-hex" type="text" bind:value={bgColor} maxlength="7" spellcheck="false" placeholder="#000000" />
           </div>
-          <div class="cn">fills areas outside the content zone in each frame</div>
+          <div class="cn">fills the area outside the image</div>
         </div>
 
         <!-- Drop zone (for gif/video, or add more for images) -->
@@ -480,9 +417,9 @@
         {#if mode === 'images' && imageSlots.length > 0}
           <div class="cg">
             <div class="cl">frame order <span class="cn-inline">drag to reorder</span></div>
-            <div class="img-list">
-              {#each imageSlots as slot, i}
-                <div class="img-row" class:dragging={dragSrcIdx === i}
+            <div class="img-list" role="list">
+              {#each imageSlots as slot, i (slot.url)}
+                <div class="img-row" role="listitem" class:dragging={dragSrcIdx === i}
                   draggable="true"
                   ondragstart={() => onDragStart(i)}
                   ondragover={(e) => onDragOver(e, i)}
@@ -493,7 +430,7 @@
                     <span class="img-frame">frame {(10 + i).toString().padStart(4,'0')}</span>
                     <span class="img-name">{slot.name}</span>
                   </div>
-                  <button class="img-del" onclick={() => removeSlot(i)}><i class="fa-solid fa-xmark"></i></button>
+                  <button class="img-del" aria-label={`Remove ${slot.name}`} onclick={() => removeSlot(i)}><i class="fa-solid fa-xmark"></i></button>
                 </div>
               {/each}
             </div>
@@ -514,7 +451,7 @@
             </button>
           </div>
           {#if !allTargetsFound}
-            <div class="cn-warn"><i class="fa-solid fa-triangle-exclamation"></i> {targets.filter(t => t.info).length}/35 boot frames found in firmware.</div>
+            <div class="cn-warn"><i class="fa-solid fa-triangle-exclamation"></i> {targets.filter(Boolean).length}/35 boot frames found in firmware.</div>
           {/if}
         </div>
       </div>
@@ -523,31 +460,31 @@
       <div class="baw-center">
         <div class="preview-head">
           <span class="cl">device preview</span>
-          {#if showPreview && previewCanvases.length > 0}
+          {#if showPreview && framePlan.length > 0}
             <div class="playback-row">
-              <button class="play-btn" onclick={() => previewPlaying ? stopPlayback() : startPlayback()}>
+              <button class="play-btn" aria-label={previewPlaying ? 'Pause' : 'Play'} onclick={() => previewPlaying ? stopPlayback() : startPlayback()}>
                 <i class="fa-solid {previewPlaying ? 'fa-pause' : 'fa-play'}"></i>
               </button>
               <span class="frame-counter">{previewFrameIdx + 10} / 44</span>
-              <input class="frame-scrub" type="range" min="0" max={previewCanvases.length - 1}
+              <input class="frame-scrub" aria-label="Preview frame" type="range" min="0" max={BOOT_FRAME_IDS.length - 1}
                 bind:value={previewFrameIdx} oninput={stopPlayback} />
             </div>
           {/if}
         </div>
 
         <div class="preview-body">
-          {#if showPreview && previewCanvases.length > 0}
+          {#if showPreview && framePlan.length > 0}
             <div class="preview-device">
-              <img class="preview-frame" src={previewCanvases[previewFrameIdx]} alt="frame preview" />
+              <canvas class="preview-frame" bind:this={previewCanvas} width={BOOT_WIDTH} height={BOOT_HEIGHT} aria-label="Boot frame preview"></canvas>
 
             </div>
-            <div class="preview-note">accumulated render — frame 0010 as base, each subsequent frame overlaid at (0,0)</div>
+            <div class="preview-note">{fullScreen ? '480×222' : 'Accumulated render at (0,0)'}</div>
           {:else if showPreview}
             <div class="preview-empty"><i class="fa-solid fa-spinner fa-spin"></i></div>
           {:else}
             <div class="preview-empty">
               <i class="fa-solid fa-eye"></i>
-              <span>click preview to see device-accurate render</span>
+              <span>click preview to see the animation</span>
             </div>
           {/if}
         </div>
@@ -556,33 +493,51 @@
       <!-- Right: zone + placement -->
       <div class="baw-right">
         <div class="baw-right-head">
-          <span class="cl">content zone</span>
+          <span class="cl">{fullScreen ? 'full-screen placement' : 'content zone'}</span>
         </div>
         <div class="baw-right-body">
-          <div class="cg">
-            <div class="cl-sub">zone preset</div>
-            <div class="zone-tabs">
-              {#each ZONES as z}
-                <button class="zone-tab" class:active={selectedZoneId === z.id}
-                  onclick={() => { selectedZoneId = z.id; }}>
-                  {z.label}
-                </button>
-              {/each}
+          {#if fullScreen}
+            <label class="cl-sub">
+              Edit placement
+              <select value={editFrame} onchange={(e) => {
+                editFrame = Number(e.currentTarget.value);
+                if (editFrame >= 0) {
+                  stopPlayback();
+                  previewFrameIdx = editFrame;
+                  showPreview = true;
+                }
+              }}>
+                <option value={-1}>All frames</option>
+                {#each BOOT_FRAME_IDS as id, i (id)}
+                  <option value={i}>Frame {id}</option>
+                {/each}
+              </select>
+            </label>
+          {:else}
+            <div class="cg">
+              <div class="cl-sub">zone preset</div>
+              <div class="zone-tabs">
+                {#each ZONES as z (z.id)}
+                  <button class="zone-tab" class:active={selectedZoneId === z.id}
+                    onclick={() => { selectedZoneId = z.id; fitToZone(); }}>
+                    {z.label}
+                  </button>
+                {/each}
+              </div>
             </div>
-          </div>
-
+          {/if}
           <div class="cg">
             <div class="cl-sub">
               placement
               <label class="stretch-toggle">
-                <input type="checkbox" bind:checked={stretchMode} />
+                <input type="checkbox" checked={placement.stretch} onchange={(e) => fitToZone(e.currentTarget.checked)} />
                 stretch
               </label>
             </div>
             <div class="placement-editor"
-              style="width:226px;height:{editorPxH}px;">
-              <div class="pe-content"
-                style="left:{contentPxL}px;top:{contentPxT}px;width:{contentPxW}px;height:{contentPxH}px;"
+              style="width:{EDITOR_WIDTH}px;height:{editorPxH}px;">
+              <div class="pe-content" role="group" aria-label="Drag to position the frame content"
+                style="left:{EDITOR_PAD + content.x * editorScale}px;top:{EDITOR_PAD + content.y * editorScale}px;width:{content.w * editorScale}px;height:{content.h * editorScale}px;"
                 onpointerdown={onEditorPointerDown}
                 onpointermove={onEditorPointerMove}
                 onpointerup={onEditorPointerUp}
@@ -594,16 +549,20 @@
               <div class="rs-group">
                 <div class="rs-header">
                   <span class="rs-label">size</span>
-                  <span class="rs-val">{sizeSlider}%</span>
+                  <span class="rs-val">{placement.size}%</span>
                 </div>
                 <input class="rs-range" type="range" min="5" max="100"
-                  value={sizeSlider}
-                  oninput={(e) => { const v = +(e.target as HTMLInputElement).value; sizeSlider = v; setSize(v); }} />
+                  aria-label="Content size" value={placement.size}
+                  oninput={(e) => updatePlacement({ size: Number(e.currentTarget.value) })} />
               </div>
             </div>
-            <div class="cn">
-              offset ({contentOffsetX},{contentOffsetY}) · {contentW}×{contentH}px
-              <button class="cn-reset" onclick={fitToZone}>reset</button>
+            <div class="cn position-fields">
+              <label>X <input type="number" min="0" max={zone.w - content.w} value={content.x}
+                onchange={(e) => updatePlacement({ x: Number(e.currentTarget.value) })} /></label>
+              <label>Y <input type="number" min="0" max={zone.h - content.h} value={content.y}
+                onchange={(e) => updatePlacement({ y: Number(e.currentTarget.value) })} /></label>
+              {content.w}×{content.h}px
+              <button class="cn-reset" onclick={() => fitToZone()}>reset</button>
             </div>
           </div>
         </div>
@@ -664,7 +623,7 @@
   }
 
   .resize-sliders { display: flex; flex-direction: column; gap: 6px; width: 100%; }
-  .rs-row { display: flex; align-items: center; gap: 6px; }
+  .position-fields input { width: 4em; }
   .rs-label { font-size: 10px; text-transform: uppercase; letter-spacing: 1px; color: var(--text-faint); width: 10px; flex-shrink: 0; }
   .rs-range { width: 100%; display: block; -webkit-appearance: none; appearance: none; height: 2px; background: var(--border2); outline: none; cursor: pointer; border-radius: 1px; }
   .rs-range::-webkit-slider-thumb { -webkit-appearance: none; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); cursor: pointer; }

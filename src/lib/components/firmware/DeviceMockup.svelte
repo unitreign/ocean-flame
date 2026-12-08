@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { asset } from '$app/paths';
   interface Props {
     deviceType: 'echo' | 'mini' | 'unknown';
     deviceColor: string;
@@ -46,7 +47,7 @@
 <div class="mockup">
   {#if shouldShowDevice}
     <div class="device-wrap">
-      <img class="device-img" src="/images/{deviceColor}{deviceType}.png" alt="{deviceType}" draggable="false" />
+      <img class="device-img" src={asset(`/images/${deviceColor}${deviceType}.png`)} alt="{deviceType}" draggable="false" />
       {#if imageData}
         <canvas bind:this={canvasEl} class="screen-canvas"
           style="left:{cfg.left}%;top:{cfg.top}%;width:{cfg.width}%;height:{cfg.height}%;"></canvas>

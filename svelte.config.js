@@ -3,8 +3,9 @@ import adapter from '@sveltejs/adapter-static';
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
 	kit: {
+		paths: { base: process.env.BASE_PATH ?? '' },
 		adapter: adapter({
-			fallback: 'index.html' // may differ from host to host
+			fallback: '404.html'
 		})
 	}
 };

@@ -12,7 +12,8 @@ const INDEX_START = 0x20;
 const INDEX_PADDING = 0x400;
 const FOOTER_SIZE = 22;
 const MIB = 0x100000;
-const SLOT_BUDGET = 40 * MIB;
+export const ECHO_DEFAULT_SLOT_BUDGET = 40 * MIB;
+const INSTALLER_ROUNDING_BIAS = 0x104000;
 
 const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
 	let crc = i << 24;
@@ -45,16 +46,18 @@ function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 function installerCopyLength(headerCopy: number): number {
-	return Math.floor((headerCopy + 0x104000) / MIB) * MIB;
+	return Math.floor((headerCopy + INSTALLER_ROUNDING_BIAS) / MIB) * MIB;
 }
 
 // Check the build and its unchanged boot routine. A whole-image hash changes after export.
 export function isEchoV200(firmware: Uint8Array): boolean {
 	if (firmware.length < 0x9af65e) return false;
 	const header = new DataView(firmware.buffer, firmware.byteOffset, firmware.byteLength);
+	const graphicsStart = header.getUint32(GRAPHICS_OFFSET_FIELD, true);
 	return header.getUint32(0, true) === 0x10282026
-		&& header.getUint32(GRAPHICS_OFFSET_FIELD, true) === 0x9af63e
-		&& header.getUint32(0x9af64e, true) === 825
+		&& graphicsStart >= 0x9af63e && graphicsStart + INDEX_START <= firmware.length
+		&& matchesAscii(firmware, graphicsStart, 'ROCK26IMAGERES  ')
+		&& header.getUint32(graphicsStart + 0x10, true) === 825
 		&& rockchipCrc32(firmware.subarray(0x2de80, 0x2def4)) === 0x6283ca45;
 }
 
@@ -63,6 +66,13 @@ const menuTitleCalls = [
 	{ offset: 0x83644, original: Uint8Array.of(0xe4, 0xf7, 0xd0, 0xfb) },
 ];
 const skippedCall = Uint8Array.of(0x00, 0xbf, 0x00, 0xbf);
+// Extend the menu redraw through the stock title box and retain the status refresh.
+const menuTitleBackground = [
+	{ offset: 0x83660, original: Uint8Array.of(0x85), hidden: Uint8Array.of(0xa0) },
+	{ offset: 0x83668, original: Uint8Array.of(0x1b), hidden: Uint8Array.of(0x00) },
+	{ offset: 0x83674, original: Uint8Array.of(0x21, 0x20, 0xe9, 0xf7, 0x5f, 0xf9),
+		hidden: Uint8Array.of(0x01, 0x20, 0xe4, 0xf7, 0x92, 0xfc) },
+];
 
 export function isEchoMenuTitleHidden(firmware: Uint8Array): boolean {
 	return isEchoV200(firmware) && menuTitleCalls.every(({ offset }) =>
@@ -76,9 +86,18 @@ export function setEchoMenuTitleHidden(firmware: Uint8Array, hidden: boolean): v
 		equalBytes(firmware.subarray(offset, offset + 4), original))) {
 		throw new Error('Unexpected main menu instructions');
 	}
-	if (hidden === currentlyHidden) return;
+	const matchesBackground = (useHidden: boolean) => menuTitleBackground.every(({ offset, original, hidden: replacement }) =>
+		equalBytes(firmware.subarray(offset, offset + original.length), useHidden ? replacement : original));
+	const backgroundHidden = matchesBackground(true);
+	if (!matchesBackground(false) && !(currentlyHidden && backgroundHidden)) {
+		throw new Error('Unexpected main menu background instructions');
+	}
+	if (hidden === currentlyHidden && hidden === backgroundHidden) return;
 	for (const { offset, original } of menuTitleCalls) {
 		firmware.set(hidden ? skippedCall : original, offset);
+	}
+	for (const { offset, original, hidden: replacement } of menuTitleBackground) {
+		firmware.set(hidden ? replacement : original, offset);
 	}
 	updateEchoImageChecksum(firmware);
 }
@@ -103,7 +122,8 @@ export function parseEchoImageResources(firmware: Uint8Array) {
 	const bodyEnd = firmware.length - 4;
 	if (graphicsStart < HEADER_SIZE || graphicsStart % 2 || graphicsEnd > headerCopy
 		|| headerCopy % HEADER_SIZE || headerCopy + HEADER_SIZE > bodyEnd
-		|| bodyEnd !== installerCopyLength(headerCopy) || bodyEnd > SLOT_BUDGET
+		|| headerCopy + INSTALLER_ROUNDING_BIAS > 0xffffffff
+		|| bodyEnd !== installerCopyLength(headerCopy)
 		|| !equalBytes(firmware.subarray(0, HEADER_SIZE), firmware.subarray(headerCopy, headerCopy + HEADER_SIZE))
 		|| firmware.subarray(graphicsEnd, headerCopy).some(byte => byte !== 0)
 		|| firmware.subarray(headerCopy + HEADER_SIZE, bodyEnd).some(byte => byte !== 0)
@@ -157,7 +177,11 @@ export function parseEchoImageResources(firmware: Uint8Array) {
 	return { graphicsStart, graphicsEnd, pixelsStart, namesStart, headerCopy, entries };
 }
 
-export function rebuildEchoImageResources(firmware: Uint8Array, replacements: ReadonlyMap<number, ResourcePixels>): Uint8Array {
+export function rebuildEchoImageResources(
+	firmware: Uint8Array,
+	replacements: ReadonlyMap<number, ResourcePixels>,
+	allowOversized = false,
+): Uint8Array {
 	const source = parseEchoImageResources(firmware);
 	const { graphicsStart, graphicsEnd, pixelsStart, namesStart, entries } = source;
 	for (const [id, { width, height, data }] of replacements) {
@@ -202,13 +226,16 @@ export function rebuildEchoImageResources(firmware: Uint8Array, replacements: Re
 	}
 
 	let layout = plan('none');
-	if (layout.copyLength > SLOT_BUDGET) layout = plan('replacements');
-	if (layout.copyLength > SLOT_BUDGET) layout = plan('all');
-	if (layout.copyLength > SLOT_BUDGET) {
-		throw new Error('Rebuilt ECHO firmware exceeds the 40 MiB installer slot budget');
+	if (layout.copyLength > ECHO_DEFAULT_SLOT_BUDGET) layout = plan('replacements');
+	if (layout.copyLength > ECHO_DEFAULT_SLOT_BUDGET) layout = plan('all');
+	if (layout.copyLength > ECHO_DEFAULT_SLOT_BUDGET && !allowOversized) {
+		throw new Error('Rebuilt ECHO firmware exceeds the 40 MiB slot budget. Enable oversized IMG export in Save to continue.');
 	}
 
 	const { payloads, records, newNamesStart, newGraphicsEnd, headerCopy, copyLength } = layout;
+	if (headerCopy + INSTALLER_ROUNDING_BIAS > 0xffffffff) {
+		throw new Error('Rebuilt ECHO firmware exceeds the installer’s 32-bit length field');
+	}
 	const output = new Uint8Array(copyLength + 4);
 	const view = new DataView(output.buffer);
 	output.set(firmware.subarray(0, graphicsStart + pixelsStart));

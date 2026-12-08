@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { asset } from '$app/paths';
   import type { FontDebugImage } from "$lib/rse/utils/font-detection";
   import { Button, Window, WindowBody } from "./index.js";
 
@@ -34,7 +35,7 @@
       <div class="font-debug-content">
         <div class="error-message">
           <div class="error-icon">
-            <img src="/dialog-error.png" alt="error" />
+            <img src={asset("/dialog-error.png")} alt="error" />
           </div>
           <div class="error-text">
             {#if fileName}

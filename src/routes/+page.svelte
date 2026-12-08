@@ -398,22 +398,36 @@
         <div class="tg tg-save">
           <div class="tg-label">save</div>
           {#if fwState.fullScreenBoot}
-            {#if !fwState.hasEchoMenuTransition && !fwState.menuTransitionZip}
+            <label>
+              <input type="checkbox" bind:checked={fwState.allowOversizedEcho} disabled={fwState.isProcessing}
+                aria-describedby={fwState.allowOversizedEcho ? 'echo-oversized-note' : undefined} />
+              allow IMG larger than 40 MiB
+            </label>
+            {#if fwState.allowOversizedEcho}
+              <small id="echo-oversized-note">Experimental. Larger images can move the backup slot. Hardware compatibility and rollback are uncertain.</small>
+            {/if}
+            {#if !fwState.hasEchoMenuTransition && !fwState.menuTransitionZip && !fwState.generateMenuCrossfade}
               <label>
                 <input type="checkbox" bind:checked={fwState.hideEchoMenuTitle} disabled={fwState.isProcessing} />
                 hide main menu title bar
               </label>
             {/if}
+            <label>
+              <input type="checkbox" bind:checked={fwState.generateMenuCrossfade}
+                disabled={fwState.isProcessing || !!fwState.menuTransitionZip} />
+              generate 8-frame menu crossfades
+            </label>
             <label class="menu-transition-option">
               <span class="tg-label">experimental menu transitions</span>
               <input type="file" accept=".zip" disabled={fwState.isProcessing}
                 aria-describedby="menu-transition-format"
                 onchange={(event) => {
                   fwState.menuTransitionZip = event.currentTarget.files?.[0] ?? null;
+                  if (fwState.menuTransitionZip) fwState.generateMenuCrossfade = false;
                   event.currentTarget.value = '';
                 }} />
             </label>
-            <small id="menu-transition-format">ZIP with 01.png–06.png, each 480×120. The menu title bar is hidden.</small>
+            <small id="menu-transition-format">Custom ZIP with 01.png–06.png at the root. Use 480×1312 PNGs for eight frames or 480×120 for one frame. Transitions hide the menu title bar.</small>
             {#if fwState.menuTransitionZip}
               <button class="tbtn" disabled={fwState.isProcessing} onclick={() => (fwState.menuTransitionZip = null)}>
                 Remove {fwState.menuTransitionZip.name}

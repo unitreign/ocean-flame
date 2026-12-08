@@ -7,6 +7,10 @@ import {
 
 export const MENU_TRANSITION_WIDTH = 480;
 export const MENU_TRANSITION_HEIGHT = 120;
+export const MENU_ANIMATION_FRAME_HEIGHT = 164;
+export const MENU_ANIMATION_FRAMES = 8;
+export const MENU_ANIMATION_ATLAS_HEIGHT = MENU_ANIMATION_FRAME_HEIGHT * MENU_ANIMATION_FRAMES;
+const menuAnimationTop = 40;
 export const MENU_TRANSITION_FILES = ['01.png', '02.png', '03.png', '04.png', '05.png', '06.png'];
 
 const menuHeight = 222;
@@ -41,49 +45,117 @@ const transitionHandler = bytes(
 );
 const unchangedTail = bytes('0020e4f78ffcafE7');
 
+// ECHO V2.0.0, module 21. Eight 164-row frames begin after the final 222-row page.
+// Reversing direction reuses the same frames in reverse. The final page uses the stock blitter.
+// The jump at 0x83600 enters an existing diagnostic block, which the skip preserves on its normal path.
+const animationOffset = 0x83544;
+const diagnosticOffset = 0x83542;
+const originalDiagnostic = bytes('b978');
+const skipDiagnostic = bytes('4ee0');
+const animationJump = bytes('fff7a0bf');
+const animation = bytes(
+	'234f244909ab38880a8833f810c062452dd0a1f800c0471e48bf052733f817c062450cd0471c062f08bf0027' +
+	'33f817c062451cd1a4277f4240f25a5803e03846a4274ff0de0802a931f810b05846a42100910021c8f12802' +
+	'4346e5f7affab844b8f1de0f03d340f2fe508045eed30a48008802a931f81000de210091002100220023e5f7' +
+	'9bfa0120e4f7e7fc00f053b8d448020344280203d4480203',
+);
+
 function matchesAt(firmware: Uint8Array, offset: number, expected: Uint8Array): boolean {
 	return expected.every((byte, i) => firmware[offset + i] === byte);
 }
 
-export function isEchoMenuTransitionPatched(firmware: Uint8Array): boolean {
-	return isEchoV200(firmware) && matchesAt(firmware, handlerOffset, transitionHandler);
+function installedTransitionHeight(firmware: Uint8Array): number {
+	if (matchesAt(firmware, handlerOffset, transitionHandler)) return MENU_TRANSITION_HEIGHT;
+	if (matchesAt(firmware, handlerOffset, animationJump)
+		&& matchesAt(firmware, diagnosticOffset, skipDiagnostic)
+		&& matchesAt(firmware, animationOffset, animation)) return MENU_ANIMATION_ATLAS_HEIGHT;
+	return 0;
 }
 
-export function rebuildEchoMenuTransition(firmware: Uint8Array, strips: readonly Uint8Array[]): Uint8Array {
-	if (!isEchoV200(firmware)) throw new Error('Menu transitions require SNOWSKY ECHO V2.0.0');
-	if (strips.length !== menuIds.length ||
-		strips.some(strip => strip.length !== MENU_TRANSITION_WIDTH * MENU_TRANSITION_HEIGHT * 2)) {
-		throw new Error('Expected six 480×120 RGB565 transition strips');
+export function isEchoMenuTransitionPatched(firmware: Uint8Array): boolean {
+	return isEchoV200(firmware) && installedTransitionHeight(firmware) !== 0;
+}
+
+function blendMenuFrames(from: Uint8Array, to: Uint8Array): Uint8Array {
+	const frameBytes = MENU_TRANSITION_WIDTH * MENU_ANIMATION_FRAME_HEIGHT * 2;
+	const start = MENU_TRANSITION_WIDTH * menuAnimationTop * 2;
+	const strip = new Uint8Array(frameBytes * MENU_ANIMATION_FRAMES);
+	const mix = (a: number, b: number, t: number) => Math.round(a + (b - a) * t);
+	for (let frame = 0; frame < MENU_ANIMATION_FRAMES; frame++) {
+		const progress = (frame + 1) / (MENU_ANIMATION_FRAMES + 1);
+		const t = progress * progress * (3 - 2 * progress);
+		for (let i = 0; i < frameBytes; i += 2) {
+			const a = (from[start + i] << 8) | from[start + i + 1];
+			const b = (to[start + i] << 8) | to[start + i + 1];
+			const pixel = (mix(a >> 11, b >> 11, t) << 11)
+				| (mix((a >> 5) & 63, (b >> 5) & 63, t) << 5)
+				| mix(a & 31, b & 31, t);
+			const offset = frame * frameBytes + i;
+			strip[offset] = pixel >> 8;
+			strip[offset + 1] = pixel & 255;
+		}
 	}
-	const alreadyPatched = isEchoMenuTransitionPatched(firmware);
-	if ((!alreadyPatched && ![stockHandler, noTitleHandler, fullRepaintHandler].some(handler =>
-		matchesAt(firmware, handlerOffset, handler))) ||
-		!matchesAt(firmware, handlerOffset + transitionHandler.length, unchangedTail)) {
+	return strip;
+}
+
+export function rebuildEchoMenuTransition(
+	firmware: Uint8Array,
+	strips: readonly Uint8Array[] | 'crossfade',
+	allowOversized = false,
+): Uint8Array {
+	if (!isEchoV200(firmware)) throw new Error('Menu transitions require SNOWSKY ECHO V2.0.0');
+	const bytesPerRow = MENU_TRANSITION_WIDTH * 2;
+	const stripHeight = strips === 'crossfade' ? MENU_ANIMATION_ATLAS_HEIGHT : strips[0]?.length / bytesPerRow;
+	if ((stripHeight !== MENU_TRANSITION_HEIGHT && stripHeight !== MENU_ANIMATION_ATLAS_HEIGHT)
+		|| (strips !== 'crossfade' && (strips.length !== menuIds.length
+			|| strips.some(strip => strip.length !== bytesPerRow * stripHeight)))) {
+		throw new Error('Expected six 480×120 strips or six 480×1312 animation atlases');
+	}
+	const installed = installedTransitionHeight(firmware);
+	const multiple = stripHeight === MENU_ANIMATION_ATLAS_HEIGHT;
+	if ((!installed && ![stockHandler, noTitleHandler, fullRepaintHandler].some(handler =>
+		matchesAt(firmware, handlerOffset, handler)))
+		|| !matchesAt(firmware, handlerOffset + transitionHandler.length, unchangedTail)
+		|| (multiple && installed !== MENU_ANIMATION_ATLAS_HEIGHT
+			&& !matchesAt(firmware, diagnosticOffset, originalDiagnostic))) {
 		throw new Error('Unexpected main menu renderer instructions');
+	}
+	if (!multiple && installed === MENU_ANIMATION_ATLAS_HEIGHT) {
+		throw new Error('Use an eight-frame atlas with firmware that already has an eight-frame menu animation');
 	}
 
 	const source = new DataView(firmware.buffer, firmware.byteOffset, firmware.byteLength);
 	const { entries } = parseEchoImageResources(firmware);
 	const replacements = new Map<number, { width: number; height: number; data: Uint8Array }>();
-	const pageBytes = MENU_TRANSITION_WIDTH * menuHeight * 2;
-	const atlasHeight = menuHeight + MENU_TRANSITION_HEIGHT;
+	const pageBytes = bytesPerRow * menuHeight;
+	const atlasHeight = menuHeight + stripHeight;
 	for (const [i, id] of menuIds.entries()) {
 		if (source.getUint16(entryTableOffset + i * 2, true) !== id) {
 			throw new Error('Unexpected main menu resource order');
 		}
-		for (const target of [id, id + darkBank]) {
+		for (const bank of [0, darkBank]) {
+			const target = id + bank;
 			const entry = entries[target];
-			if (entry?.width !== MENU_TRANSITION_WIDTH || entry.height !== (alreadyPatched ? atlasHeight : menuHeight)) {
+			const next = entries[menuIds[(i + 1) % menuIds.length] + bank];
+			if ([entry, next].some(page => page?.width !== MENU_TRANSITION_WIDTH || page.height !== menuHeight + installed)) {
 				throw new Error(`Unexpected main menu resource dimensions for ID ${target}`);
 			}
-			const data = new Uint8Array(pageBytes + strips[i].length);
+			const strip = strips === 'crossfade' ? blendMenuFrames(entry.data, next.data) : strips[i];
+			const data = new Uint8Array(pageBytes + strip.length);
 			data.set(entry.data.subarray(0, pageBytes));
-			data.set(strips[i], pageBytes);
+			data.set(strip, pageBytes);
 			replacements.set(target, { width: MENU_TRANSITION_WIDTH, height: atlasHeight, data });
 		}
 	}
-	const output = rebuildEchoImageResources(firmware, replacements);
-	output.set(transitionHandler, handlerOffset);
+
+	const output = rebuildEchoImageResources(firmware, replacements, allowOversized);
+	if (multiple) {
+		output.set(skipDiagnostic, diagnosticOffset);
+		output.set(animation, animationOffset);
+		output.set(animationJump, handlerOffset);
+	} else {
+		output.set(transitionHandler, handlerOffset);
+	}
 	updateEchoImageChecksum(output);
 	return output;
 }

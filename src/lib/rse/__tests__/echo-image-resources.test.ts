@@ -78,6 +78,29 @@ function expectSameBytes(before: Uint8Array, after: Uint8Array) {
 }
 
 describe('ECHO ROCK26IMAGERES rebuilding', () => {
+	it.skipIf(!process.env.EMB_ECHO_V200_IMG)('builds and updates eight-frame menu atlases while keeping both final theme pages', () => {
+		const original = readFileSync(process.env.EMB_ECHO_V200_IMG!);
+		const before = parseEchoImageResources(original);
+		const strips = Array.from({ length: 6 }, (_, index) => new Uint8Array(480 * 1312 * 2).fill(index + 1));
+		const rebuilt = rebuildEchoMenuTransition(original, strips, true);
+		expect(isEchoMenuTransitionPatched(rebuilt)).toBe(true);
+		const { entries } = parseEchoImageResources(rebuilt);
+		for (const [index, id] of [100, 105, 104, 103, 102, 101].entries()) {
+			for (const target of [id, id + 366]) {
+				expect(entries[target]).toMatchObject({ width: 480, height: 1534 });
+				expectSameBytes(entries[target].data.subarray(0, FRAME_BYTES), before.entries[target].data);
+				expectSameBytes(entries[target].data.subarray(FRAME_BYTES), strips[index]);
+			}
+		}
+		expectSameBytes(rebuilt, rebuildEchoMenuTransition(rebuilt, strips, true));
+		const crossfade = rebuildEchoMenuTransition(rebuilt, 'crossfade', true);
+		expect(checksum(crossfade)).toBe(rockchipCrc32(crossfade.subarray(0, -4)));
+		const generated = parseEchoImageResources(crossfade).entries[100].data;
+		expectSameBytes(generated.subarray(0, FRAME_BYTES), before.entries[100].data);
+		expect(Buffer.compare(generated.subarray(FRAME_BYTES), strips[0])).not.toBe(0);
+		expect(() => rebuildEchoMenuTransition(crossfade, [], true)).toThrow('Expected six');
+	});
+
 	it.skipIf(!process.env.EMB_ECHO_V200_IMG)('appends six menu strips and installs the guarded V2 render hook', () => {
 		const original = readFileSync(process.env.EMB_ECHO_V200_IMG!);
 		const strips = Array.from({ length: 6 }, (_, index) => new Uint8Array(480 * 120 * 2).fill(index + 1));
@@ -107,14 +130,14 @@ describe('ECHO ROCK26IMAGERES rebuilding', () => {
 		expect(() => rebuildEchoMenuTransition(unexpected, strips)).toThrow('Unexpected main menu renderer instructions');
 	});
 
-	it.skipIf(!process.env.EMB_ECHO_V200_IMG)('hides and restores only the V2 main menu title calls', () => {
+	it.skipIf(!process.env.EMB_ECHO_V200_IMG)('hides the V2 main menu title and redraws its background, then restores stock', () => {
 		const original = readFileSync(process.env.EMB_ECHO_V200_IMG!);
 		const edited = new Uint8Array(original);
 		expect(isEchoMenuTitleHidden(edited)).toBe(false);
 		setEchoMenuTitleHidden(edited, true);
 		expect(isEchoMenuTitleHidden(edited)).toBe(true);
 		expect(checksum(edited)).toBe(rockchipCrc32(edited.subarray(0, -4)));
-		for (const [start, end] of [[0, 0x8362a], [0x8362e, 0x83644], [0x83648, -4]]) {
+		for (const [start, end] of [[0, 0x8362a], [0x8362e, 0x83644], [0x83648, 0x83660], [0x83661, 0x83668], [0x83669, 0x83674], [0x8367a, -4]]) {
 			expectSameBytes(original.subarray(start, end), edited.subarray(start, end));
 		}
 		setEchoMenuTitleHidden(edited, false);
@@ -180,6 +203,19 @@ describe('ECHO ROCK26IMAGERES rebuilding', () => {
 		const { namesStart } = parseEchoImageResources(original);
 		original[namesStart + 0x60] ^= 1;
 		expect(() => parseEchoImageResources(original)).toThrow('resource 0');
+	});
+
+	it('rebuilds and parses a larger image when the experimental export is enabled', () => {
+		const original = fixture(34 * MIB, true);
+		const replacements = fullScreenFrames();
+		const rebuilt = rebuildEchoImageResources(original, replacements, true);
+		expect(rebuilt.length).toBeGreaterThan(40 * MIB + 4);
+		const { entries } = parseEchoImageResources(rebuilt);
+		expect(entries).toHaveLength(COUNT);
+		for (const [id, replacement] of replacements) {
+			expectSameBytes(entries[id].data, replacement.data);
+		}
+		expect(checksum(rebuilt)).toBe(rockchipCrc32(rebuilt.subarray(0, -4)));
 	});
 
 	it.skipIf(!process.env.EMB_ECHO_V200_IMG)('round-trips the original V2.0.0 IMG with 35 distinct frames', () => {

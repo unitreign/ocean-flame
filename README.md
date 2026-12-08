@@ -42,6 +42,16 @@ A web-based firmware image editor for Snowsky Echo and Echo Mini devices. Fork o
 5. Replace by dragging a new image onto the viewer, pasting, or using Import Image
 6. Download modified firmware with Ctrl+S or the Download .img button
 
+## ECHO V2.0.0 tools
+
+These options appear when the full-size ECHO V2.0.0 IMG is loaded. Editing runs locally in the browser.
+
+- **Boot animation** accepts 35 full-screen 480×222 frames. It preserves stock playback timing.
+- **Hide main menu title bar** removes the stock title and restores the menu background beneath it. Battery and volume indicators remain available.
+- **Generate 8-frame menu crossfades** uses your current main-menu screens. Replace the six screens before downloading the IMG.
+- **Custom transitions** accept a ZIP containing `01.png` through `06.png` at its root. The six files represent Playback → Text, Text → Music settings, Music settings → System settings, System settings → Files, Files → Media, and Media → Playback. The same frames play in reverse for the other direction. Use 480×1312 PNGs with eight 480×164 frames stacked top to bottom. Each frame replaces screen rows 40–203. For the original single-frame format, use 480×120 PNGs covering rows 40–159.
+- Exporting images over 40 MiB requires enabling the experimental option under **save**. Verify the exported IMG on your device before distributing it.
+
 ## Compatibility
 
 | Device | Status |
@@ -63,7 +73,7 @@ Short version: remove SD card → turn on → connect USB → USB Data mode → 
 **This tool modifies device firmware. Improper use may brick your device.**
 
 - Always back up your original firmware before making changes
-- Replacement images must match the exact dimensions of the original
+- Most replacement images must match the original dimensions. The ECHO V2.0.0 boot editor supports the full-screen format described above.
 - Flash at your own risk — no recovery guarantee
 
 ## Support

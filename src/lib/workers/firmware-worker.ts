@@ -212,6 +212,7 @@ interface WorkerRequest {
   offset?: number;
   rgb565Data?: Uint8Array; // Pre-converted RGB565 data
   fullScreenBoot?: boolean;
+  allowOversizedEcho?: boolean;
   images?: Array<{
     // For batch replacement
     imageName: string;
@@ -1043,7 +1044,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>): Promise<void> => {
           return;
         }
 
-        const { images, fullScreenBoot } = e.data;
+        const { images, fullScreenBoot, allowOversizedEcho } = e.data;
 
         if (!images || images.length === 0) {
           self.postMessage({
@@ -1078,7 +1079,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>): Promise<void> => {
             throw new Error("Expected all 35 boot frames (IDs 10–44)");
           }
 
-          firmwareData = rebuildEchoImageResources(firmwareData, replacements);
+          firmwareData = rebuildEchoImageResources(firmwareData, replacements, allowOversizedEcho);
           const updatedImages = buildBitmapListFromMetadata(firmwareData, true);
           const layoutChanged = updatedImages.some((img, i) =>
             img.offset !== currentImages[i].offset || img.name !== currentImages[i].name);
@@ -1328,7 +1329,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>): Promise<void> => {
           console.log("[analyzeFonts] User font loaded:", fontFamily);
 
           // Load tofu font for fallback rendering
-          const tofuResponse = await fetch("/AND-Regular.ttf");
+          const tofuResponse = await fetch(`${import.meta.env.BASE_URL}AND-Regular.ttf`);
           if (!tofuResponse.ok) {
             throw new Error(`Failed to fetch tofu font: ${tofuResponse.statusText}`);
           }
@@ -1506,7 +1507,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>): Promise<void> => {
           console.log("[replaceFontsWorker] User font loaded:", fontFamily);
 
           // Load tofu font for detection (fetch from server)
-          const tofuResponse = await fetch("/AND-Regular.ttf");
+          const tofuResponse = await fetch(`${import.meta.env.BASE_URL}AND-Regular.ttf`);
           if (!tofuResponse.ok) {
             throw new Error(`Failed to fetch tofu font: ${tofuResponse.status} ${tofuResponse.statusText}`);
           }
